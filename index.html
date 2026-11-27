@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Detail Doors · NGA Labs</title>
+<meta name="description" content="Tap a piece of a painting and step through it into a whole other work of art.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@400;600;800&family=Newsreader:opsz,wght@6..72,300;6..72,400&display=swap" rel="stylesheet">
+<style>
+:root{--blue:#0047BB;--ink:#151513;--grey:#5C5C5A;--line:#E2E2DE;--paper:#F7F6F3;--focus:#FFB600}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:#fff;color:var(--ink);font:400 17px/1.45 'Barlow Semi Condensed',Arial,sans-serif}
+button{font:inherit;color:inherit}
+a{color:var(--blue)}
+:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+.wrap{max-width:1320px;margin:0 auto;padding:0 clamp(16px,3vw,40px)}
+header.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0;border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+.kicker{font-weight:800;font-size:13px;letter-spacing:2.5px;text-transform:uppercase;color:var(--blue)}
+.brand h1{margin:0;font:300 30px/1 'Newsreader',Georgia,serif}
+.pill{white-space:nowrap;border:1.5px solid var(--line);background:#fff;border-radius:999px;padding:8px 16px;min-height:40px;cursor:pointer;font-weight:600}
+.pill:hover{border-color:var(--blue);color:var(--blue)}
+.pill.primary{background:var(--blue);border-color:var(--blue);color:#fff}
+.pill.primary:hover{background:#00368F;color:#fff}
+.pill[aria-pressed="true"]{background:var(--ink);border-color:var(--ink);color:#fff}
+
+.trailbar{display:flex;align-items:center;gap:12px;padding:12px 0;min-height:68px;border-bottom:1px solid var(--line)}
+.trail{display:flex;gap:6px;overflow-x:auto;flex:1;padding:4px 2px;scrollbar-width:thin}
+.trail button{flex:0 0 auto;width:44px;height:44px;border-radius:8px;border:2px solid transparent;padding:0;background:var(--paper) center/cover no-repeat;cursor:pointer;position:relative}
+.trail button.here{border-color:var(--blue)}
+.trail .arrow{flex:0 0 auto;align-self:center;color:#B5B5B0;font-size:14px}
+.stats{font-size:15px;color:var(--grey);white-space:nowrap}
+.stats b{color:var(--ink);font-weight:600}
+
+main.layout{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:clamp(20px,3vw,44px);padding:24px 0 64px}
+@media (max-width:860px){main.layout{grid-template-columns:1fr}}
+
+.stagebox{position:sticky;top:12px}
+@media (max-width:860px){.stagebox{position:static}}
+.stage{position:relative;background:var(--paper);border-radius:14px;display:flex;align-items:center;justify-content:center;height:min(68vh,720px);overflow:hidden}
+@media (max-width:860px){.stage{height:min(58vh,520px)}}
+@media (max-width:480px){.brand h1{font-size:26px}#restart{padding:6px 12px;font-size:15px}.controls .grp{flex-basis:100%;display:flex;gap:8px;align-items:center;margin-left:0!important}}
+.art{position:relative;max-width:100%;max-height:100%}
+.art img{display:block;width:100%;height:100%;object-fit:fill;user-select:none;-webkit-user-drag:none}
+.grid{position:absolute;inset:0;display:grid}
+.grid button{border:0;margin:0;padding:0;background:transparent;cursor:crosshair;box-shadow:inset 0 0 0 .5px rgba(255,255,255,.35)}
+.grid button:hover{background:rgba(255,255,255,.14);box-shadow:inset 0 0 0 2px rgba(255,255,255,.85)}
+.grid button.sel{box-shadow:inset 0 0 0 3px #fff,0 0 0 2px var(--blue);background:transparent;position:relative;z-index:1}
+.grid.hide-lines button:not(:hover):not(.sel){box-shadow:none}
+.hint{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);background:rgba(21,21,19,.78);color:#fff;padding:7px 14px;border-radius:999px;font-size:15px;pointer-events:none;transition:opacity .4s;white-space:nowrap}
+.zoomer{position:absolute;z-index:5;background-repeat:no-repeat;border-radius:2px;box-shadow:0 10px 40px rgba(0,0,0,.25);pointer-events:none}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+.controls .lbl{font-weight:600;font-size:14px;color:var(--grey);margin-right:2px}
+
+.info h2{margin:4px 0 2px;font:400 clamp(26px,3vw,36px)/1.1 'Newsreader',Georgia,serif}
+.info .by{font-size:18px}
+.info .meta{color:var(--grey);font-size:15px;margin-top:6px}
+.info details{margin-top:8px;font-size:15px;color:var(--grey)}
+.info summary{cursor:pointer;color:var(--blue);font-weight:600}
+.info .links{margin-top:6px;font-size:15px}
+
+.doors{margin-top:22px;border-top:1px solid var(--line);padding-top:18px}
+.doors h3{margin:0 0 4px;font:400 24px/1.2 'Newsreader',Georgia,serif}
+.doors .sub{margin:0 0 14px;color:var(--grey);font-size:15px}
+.empty{background:var(--paper);border-radius:12px;padding:22px;color:var(--grey)}
+.list{display:grid;gap:10px}
+.door{display:grid;grid-template-columns:64px 18px 88px 1fr;gap:10px;align-items:center;text-align:left;width:100%;background:#fff;border:1.5px solid var(--line);border-radius:12px;padding:10px;cursor:pointer;transition:border-color .15s,transform .15s}
+.door:hover{border-color:var(--blue);transform:translateY(-1px)}
+.door .piece{width:64px;height:64px;border-radius:6px;background-color:var(--paper);background-repeat:no-repeat}
+.door .to{color:#9B9B96;text-align:center}
+.door .whole{width:88px;height:88px;border-radius:6px;background:var(--paper) center/contain no-repeat}
+.door .tt{font:400 18px/1.15 'Newsreader',Georgia,serif;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.door .ta,.door .scale{display:block}
+.door .ta{font-size:15px;color:var(--grey);margin-top:2px}
+.door .scale{margin-top:4px;font-size:14px;font-weight:600;color:var(--blue)}
+@media (max-width:420px){.door{grid-template-columns:52px 14px 72px 1fr;gap:8px}.door .piece{width:52px;height:52px}.door .whole{width:72px;height:72px}}
+
+.status{padding:60px 0;text-align:center;color:var(--grey)}
+.status.err{color:#9B1C1C}
+footer{border-top:1px solid var(--line);padding:18px 0 32px;font-size:14px;color:var(--grey)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="brand"><span class="kicker">NGA Labs</span><h1>Detail Doors</h1></div>
+    <button class="pill" id="restart" type="button">New start</button>
+  </header>
+
+  <div class="trailbar" aria-label="Your trail">
+    <div class="trail" id="trail"></div>
+    <div class="stats" id="stats" aria-live="polite"></div>
+  </div>
+
+  <div id="status" class="status" role="status">Loading the collection…</div>
+
+  <main class="layout" id="app" hidden>
+    <section class="stagebox" aria-label="Current artwork">
+      <div class="stage" id="stage">
+        <div class="art" id="art">
+          <img id="artImg" alt="">
+          <div class="grid" id="grid" role="group" aria-label="Pieces of this artwork. Choose one to find whole artworks that look like it."></div>
+        </div>
+        <div class="hint" id="hint">Tap any piece of the picture</div>
+      </div>
+      <div class="controls">
+        <span class="grp"><span class="lbl" id="sizeLbl">Piece size</span>
+        <button class="pill" type="button" data-g="3" aria-pressed="true">Large</button>
+        <button class="pill" type="button" data-g="5" aria-pressed="false">Small</button></span>
+        <span class="grp" style="margin-left:10px"><span class="lbl">Doors</span>
+        <button class="pill" type="button" id="surprise" aria-pressed="true" title="Favor matches that are a very different size, age or medium">Surprising</button>
+        <button class="pill" type="button" id="close" aria-pressed="false" title="Show only the closest visual matches">Closest</button></span>
+      </div>
+    </section>
+
+    <section aria-label="About this artwork and its doors">
+      <div class="info" id="info"></div>
+      <div class="doors">
+        <h3 id="doorsTitle">Doors</h3>
+        <p class="sub" id="doorsSub"></p>
+        <div id="doors" class="list" aria-live="polite"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    Images: Courtesy National Gallery of Art, Washington, open-access collection. Matches are made by a simple comparison of color layout and brushstroke direction, so they are about how a piece <em>looks</em>, not what it shows. Sizes come from the Gallery's catalogue dimensions and are approximate. <span id="built"></span> A prototype; not an official Gallery site.
+  </footer>
+</div>
+
+<script>
+"use strict";
+const qs = new URLSearchParams(location.search);
+const $ = id => document.getElementById(id);
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const S = {
+  meta: null, works: [], whole: null, FEAT: 0, shards: new Map(),
+  g: 3, mode: "surprise", cur: -1, sel: -1, trail: [], pos: -1, idOf: new Map(),
+  wholeF: null, norm: null,
+};
+let IIIF = "https://api.nga.gov/iiif/";
+
+function imgURL(w, size) { return IIIF + w.u + "/full/" + size + "/0/default.jpg"; }
+function thumb(w) { return imgURL(w, "!200,200"); }
+function big(w) { return imgURL(w, "!1200,1200"); }
+function ngaURL(w) { return "https://www.nga.gov/artworks/" + w.id; }
+
+/* ---------- data ---------- */
+async function load() {
+  const [meta, buf] = await Promise.all([
+    fetch("data/works.json").then(r => { if (!r.ok) throw new Error("works.json " + r.status); return r.json(); }),
+    fetch("data/whole.bin").then(r => { if (!r.ok) throw new Error("whole.bin " + r.status); return r.arrayBuffer(); }),
+  ]);
+  S.meta = meta; S.works = meta.works; S.FEAT = meta.feat;
+  IIIF = (qs.get("base") ? qs.get("base").replace(/\/?$/, "/") : meta.iiif);
+  S.whole = new Uint8Array(buf);
+  if (S.whole.length !== S.works.length * S.FEAT) throw new Error("whole.bin does not match works.json");
+  S.works.forEach((w, i) => S.idOf.set(w.id, i));
+  S.NPATCH = meta.grids.reduce((a, g) => a + g * g, 0);
+  // weights per feature, so color, edge direction and texture count roughly equally
+  const C = meta.grid * meta.grid * 3, B = meta.bins;
+  S.weights = new Float32Array(S.FEAT);
+  for (let i = 0; i < S.FEAT; i++) S.weights[i] = i < C ? 1 / C : i < C + B ? 0.7 / B : 0.3;
+  $("built").textContent = "Data built " + meta.built + " from the Gallery's open data (" + S.works.length.toLocaleString() + " works).";
+}
+async function patchVec(i, g, cell) {
+  const shard = Math.floor(i / S.meta.shard);
+  if (!S.shards.has(shard)) {
+    const p = fetch("data/patches-" + String(shard).padStart(3, "0") + ".bin")
+      .then(r => { if (!r.ok) throw new Error("patch file " + r.status); return r.arrayBuffer(); })
+      .then(b => new Uint8Array(b));
+    S.shards.set(shard, p);
+    p.catch(() => S.shards.delete(shard));
+  }
+  const arr = await S.shards.get(shard);
+  let off = 0; for (const gg of S.meta.grids) { if (gg === g) break; off += gg * gg; }
+  const start = ((i % S.meta.shard) * S.NPATCH + off + cell) * S.FEAT;
+  return arr.subarray(start, start + S.FEAT);
+}
+
+/* ---------- matching ---------- */
+function dist(q, j) {
+  const f = S.FEAT, w = S.weights, base = j * f; let d = 0;
+  for (let k = 0; k < f; k++) { const e = q[k] - S.whole[base + k]; d += w[k] * e * e; }
+  return Math.sqrt(d);
+}
+function pieceCm(w, g) { return w.cm ? [w.cm[0] / g, w.cm[1] / g] : null; }
+async function findDoors() {
+  const cur = S.works[S.cur], q = await patchVec(S.cur, S.g, S.sel);
+  const aspect = cur.w / cur.h;
+  const piece = pieceCm(cur, S.g);
+  const seen = new Set(S.trail);
+  const cands = [];
+  for (let j = 0; j < S.works.length; j++) {
+    if (seen.has(j)) continue;
+    const w = S.works[j];
+    if (w.a === cur.a && w.t === cur.t) continue;
+    let d = dist(q, j) + 6 * Math.abs(Math.log(aspect / (w.w / w.h)));
+    cands.push([d, j]);
+  }
+  cands.sort((a, b) => a[0] - b[0]);
+  let pool = cands.slice(0, S.mode === "surprise" ? 60 : 24);
+  if (S.mode === "surprise") {
+    // reward a big change of size, age or medium, but only among close-looking candidates
+    const d0 = pool[0][0], span = (pool[pool.length - 1][0] - d0) || 1;
+    pool = pool.map(([d, j]) => {
+      const w = S.works[j]; let bonus = 0;
+      if (piece && w.cm) bonus += Math.min(Math.abs(Math.log(w.cm[1] / piece[1])), Math.log(40)) / Math.log(40) * 0.45;
+      if (cur.y != null && w.y != null) bonus += Math.min(Math.abs(cur.y - w.y), 400) / 400 * 0.3;
+      if (w.c !== cur.c) bonus += 0.15;
+      return [(d - d0) / span - bonus, j];
+    }).sort((a, b) => a[0] - b[0]);
+  }
+  const out = [], perArtist = new Map();
+  for (const [, j] of pool) {
+    const a = S.works[j].a, n = perArtist.get(a) || 0;
+    if (n >= 2) continue;
+    perArtist.set(a, n + 1); out.push(j);
+    if (out.length === 8) break;
+  }
+  return out;
+}
+
+/* ---------- formatting ---------- */
+function fmtLen(cm) { return cm >= 100 ? (cm / 100).toFixed(cm >= 1000 ? 0 : 1) + " m" : cm >= 10 ? Math.round(cm) + " cm" : cm.toFixed(1).replace(/\.0$/, "") + " cm"; }
+function fmtSize(hw) {
+  if (!hw) return "";
+  const [h, w] = hw, m = Math.max(h, w) >= 100;
+  if (m) return (h / 100).toFixed(1) + " × " + (w / 100).toFixed(1) + " m";
+  const f = x => x >= 10 ? Math.round(x) : x.toFixed(1).replace(/\.0$/, "");
+  return f(h) + " × " + f(w) + " cm";
+}
+function scaleLine(piece, w) {
+  if (!piece || !w.cm) return "";
+  const r = w.cm[1] / piece[1];
+  if (r >= 1.5) return "Whole work " + fmtSize(w.cm) + ": about " + (r >= 10 ? Math.round(r) : r.toFixed(1).replace(/\.0$/, "")) + "× as wide as your piece";
+  if (r <= 1 / 1.5) { const inv = 1 / r; return "Whole work " + fmtSize(w.cm) + ": your piece is about " + (inv >= 10 ? Math.round(inv) : inv.toFixed(1).replace(/\.0$/, "")) + "× wider"; }
+  return "Whole work " + fmtSize(w.cm) + ": about the same size as your piece";
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function pieceStyle(w, g, cell, px) {
+  // show one grid cell of a work's image by scaling the image g times and shifting it
+  const r = Math.floor(cell / g), c = cell % g;
+  return `background-image:url("${thumb(w)}");background-size:${px * g}px ${px * g}px;background-position:${-c * px}px ${-r * px}px`;
+}
+
+/* ---------- rendering ---------- */
+function fitArt() {
+  const w = S.works[S.cur]; if (!w) return;
+  const stage = $("stage"), pad = innerWidth <= 860 ? 14 : 24;
+  if (innerWidth <= 860) {
+    // on phones the stage hugs the picture instead of leaving empty bands
+    const wantH = Math.min((stage.clientWidth - pad * 2) * w.h / w.w + pad * 2, innerHeight * 0.62);
+    stage.style.height = Math.round(Math.max(wantH, 200)) + "px";
+  } else stage.style.height = "";
+  const st = stage.getBoundingClientRect();
+  const maxW = st.width - pad * 2, maxH = st.height - pad * 2;
+  const s = Math.min(maxW / w.w, maxH / w.h);
+  $("art").style.width = Math.round(w.w * s) + "px";
+  $("art").style.height = Math.round(w.h * s) + "px";
+}
+function renderGrid() {
+  const grid = $("grid"), g = S.g;
+  grid.style.gridTemplateColumns = `repeat(${g},1fr)`;
+  grid.style.gridTemplateRows = `repeat(${g},1fr)`;
+  grid.innerHTML = "";
+  for (let i = 0; i < g * g; i++) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("aria-label", `Piece in row ${Math.floor(i / g) + 1}, column ${i % g + 1}`);
+    if (i === S.sel) { b.classList.add("sel"); b.setAttribute("aria-pressed", "true"); }
+    b.addEventListener("click", () => choosePiece(i));
+    grid.appendChild(b);
+  }
+}
+function renderInfo() {
+  const w = S.works[S.cur];
+  $("info").innerHTML = `
+    <div class="kicker">${esc(w.c)}${w.cm ? " · " + fmtSize(w.cm) : ""}</div>
+    <h2>${esc(w.t)}</h2>
+    <div class="by">${esc(w.a)}${w.d ? ", " + esc(w.d) : ""}</div>
+    <div class="meta">${esc(w.m)}</div>
+    <details><summary>About this work</summary>
+      ${w.alt ? `<p>${esc(w.alt)}</p>` : ""}
+      <p>${esc(w.cl)}</p>
+    </details>
+    <div class="links"><a href="${ngaURL(w)}" target="_blank" rel="noopener">View at nga.gov</a></div>`;
+  $("artImg").alt = w.alt || (w.t + " by " + w.a);
+}
+function renderTrail() {
+  const t = $("trail"); t.innerHTML = "";
+  S.trail.forEach((j, k) => {
+    if (k) { const a = document.createElement("span"); a.className = "arrow"; a.textContent = "→"; a.setAttribute("aria-hidden", "true"); t.appendChild(a); }
+    const w = S.works[j], b = document.createElement("button");
+    b.type = "button"; b.style.backgroundImage = `url("${thumb(w)}")`;
+    b.title = w.t + " — " + w.a; b.setAttribute("aria-label", "Go back to " + w.t);
+    if (k === S.pos) b.classList.add("here");
+    b.addEventListener("click", () => { S.pos = k; show(j, false); });
+    t.appendChild(b);
+  });
+  t.scrollLeft = t.scrollWidth;
+  const ws = S.trail.map(j => S.works[j]);
+  const ys = ws.map(w => w.y).filter(y => y != null);
+  const sz = ws.map(w => w.cm && w.cm[1]).filter(Boolean);
+  const doors = S.trail.length - 1;
+  let s = `<b>${doors}</b> door${doors === 1 ? "" : "s"}`;
+  if (ys.length > 1) s += ` · <b>${Math.max(...ys) - Math.min(...ys)}</b> years`;
+  if (sz.length > 1) s += ` · ${fmtLen(Math.min(...sz))} to ${fmtLen(Math.max(...sz))} wide`;
+  $("stats").innerHTML = doors ? s : "Your trail starts here";
+}
+async function renderDoors() {
+  const box = $("doors"), w = S.works[S.cur];
+  if (S.sel < 0) {
+    $("doorsTitle").textContent = "Doors";
+    $("doorsSub").textContent = "";
+    box.innerHTML = `<div class="empty">Tap any piece of the picture: a cloud, a hand, a corner of shadow. Each piece opens onto whole artworks that look like it.</div>`;
+    return;
+  }
+  const piece = pieceCm(w, S.g);
+  $("doorsTitle").textContent = "Doors from this piece";
+  $("doorsSub").textContent = piece ? `Your piece is about ${fmtSize(piece)} of the real ${w.c.toLowerCase()}.` : "This work's size isn't recorded in a form we could check, so sizes aren't compared.";
+  box.innerHTML = `<div class="empty">Looking…</div>`;
+  let list;
+  try { list = await findDoors(); } catch (e) { box.innerHTML = `<div class="empty">Couldn't load the pieces for this work (${esc(e.message)}).</div>`; return; }
+  box.innerHTML = "";
+  for (const j of list) {
+    const m = S.works[j], b = document.createElement("button");
+    b.type = "button"; b.className = "door";
+    const sl = scaleLine(piece, m);
+    b.innerHTML = `<span class="piece" style='${pieceStyle(w, S.g, S.sel, 64)}' aria-hidden="true"></span>
+      <span class="to" aria-hidden="true">→</span>
+      <span class="whole" style='background-image:url("${thumb(m)}")' aria-hidden="true"></span>
+      <span><span class="tt">${esc(m.t)}</span><span class="ta">${esc(m.a)}${m.d ? ", " + esc(m.d) : ""}</span>${sl ? `<span class="scale">${esc(sl)}</span>` : ""}</span>`;
+    if (innerWidth <= 420) b.querySelector(".piece").setAttribute("style", pieceStyle(w, S.g, S.sel, 52));
+    b.setAttribute("aria-label", `Go through to ${m.t} by ${m.a}. ${sl}`);
+    b.addEventListener("click", () => goThrough(j));
+    box.appendChild(b);
+  }
+}
+
+/* ---------- navigation ---------- */
+function setImage(w) {
+  const img = $("artImg");
+  img.onerror = () => { if (!img.src.includes("!200,200")) img.src = thumb(w); };
+  img.src = thumb(w);                        // show the small image at once
+  const hi = new Image();
+  hi.onload = () => { if (S.works[S.cur] === w) img.src = hi.src; };
+  hi.src = big(w);
+}
+function show(j, push) {
+  if (push) { S.trail = S.trail.slice(0, S.pos + 1); S.trail.push(j); S.pos = S.trail.length - 1; }
+  S.cur = j; S.sel = -1;
+  setImage(S.works[j]); fitArt(); renderGrid(); renderInfo(); renderTrail(); renderDoors();
+  $("hint").style.opacity = 1;
+  try { history.replaceState(null, "", "#" + S.trail.map(k => S.works[k].id).join(".") + "~" + S.pos); } catch (e) {}
+}
+function choosePiece(i) {
+  S.sel = i; $("hint").style.opacity = 0;
+  [...$("grid").children].forEach((b, k) => { b.classList.toggle("sel", k === i); b.setAttribute("aria-pressed", k === i ? "true" : "false"); });
+  renderDoors();
+  if (innerWidth <= 860) $("doorsTitle").scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
+}
+function goThrough(j) {
+  const from = S.works[S.cur], g = S.g, cell = S.sel;
+  if (reduceMotion) { show(j, true); scrollStage(); return; }
+  scrollStage();
+  const art = $("art").getBoundingClientRect(), st = $("stage").getBoundingClientRect();
+  const cw = art.width / g, ch = art.height / g, r = Math.floor(cell / g), c = cell % g;
+  const z = document.createElement("div"); z.className = "zoomer";
+  Object.assign(z.style, {
+    left: (art.left - st.left + c * cw) + "px", top: (art.top - st.top + r * ch) + "px",
+    width: cw + "px", height: ch + "px",
+    backgroundImage: `url("${$("artImg").src}")`, backgroundSize: `${art.width}px ${art.height}px`,
+    backgroundPosition: `${-c * cw}px ${-r * ch}px`, transition: "all .55s cubic-bezier(.6,0,.2,1)",
+  });
+  $("stage").appendChild(z);
+  const to = S.works[j], s = Math.min((st.width - 48) / to.w, (st.height - 48) / to.h);
+  const tw = to.w * s, th = to.h * s;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    // the piece grows to the size the next work will occupy, then the next work fades in over it
+    const k = tw / cw;
+    Object.assign(z.style, {
+      left: (st.width - tw) / 2 + "px", top: (st.height - th) / 2 + "px", width: tw + "px", height: th + "px",
+      backgroundSize: `${art.width * k}px ${art.height * (th / ch)}px`, backgroundPosition: `${-c * cw * k}px ${-r * ch * (th / ch)}px`,
+    });
+  }));
+  setTimeout(() => {
+    $("art").style.opacity = 0; show(j, true);
+    requestAnimationFrame(() => { $("art").style.transition = "opacity .45s"; $("art").style.opacity = 1; z.style.transition = "opacity .45s"; z.style.opacity = 0; });
+    setTimeout(() => { z.remove(); $("art").style.transition = ""; }, 500);
+  }, 580);
+}
+function scrollStage() { if (innerWidth <= 860) $("stage").scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" }); }
+function startNew() {
+  const good = [];
+  S.works.forEach((w, i) => { if (w.c === "Painting" && w.cm && w.alt) good.push(i); });
+  const pick = good.length ? good : S.works.map((_, i) => i);
+  S.trail = []; S.pos = -1;
+  show(pick[Math.floor(Math.random() * pick.length)], true);
+}
+
+/* ---------- controls ---------- */
+document.querySelectorAll("[data-g]").forEach(b => b.addEventListener("click", () => {
+  S.g = +b.dataset.g; S.sel = -1;
+  document.querySelectorAll("[data-g]").forEach(x => x.setAttribute("aria-pressed", x === b ? "true" : "false"));
+  renderGrid(); renderDoors();
+}));
+$("surprise").addEventListener("click", () => setMode("surprise"));
+$("close").addEventListener("click", () => setMode("close"));
+function setMode(m) { S.mode = m; $("surprise").setAttribute("aria-pressed", m === "surprise"); $("close").setAttribute("aria-pressed", m === "close"); if (S.sel >= 0) renderDoors(); }
+$("restart").addEventListener("click", startNew);
+addEventListener("resize", fitArt);
+
+load().then(() => {
+  $("status").hidden = true; $("app").hidden = false;
+  const m = location.hash.match(/^#([\d.]+)~(\d+)$/);
+  const ids = m ? m[1].split(".").map(Number).filter(id => S.idOf.has(id)) : [];
+  if (ids.length) { S.trail = ids.map(id => S.idOf.get(id)); S.pos = Math.min(+m[2], S.trail.length - 1); show(S.trail[S.pos], false); }
+  else startNew();
+}).catch(e => {
+  const s = $("status"); s.classList.add("err");
+  s.textContent = "Couldn't load the collection data (" + e.message + "). If you're running this from your computer, open it through a local web server, or check that the data files were built.";
+});
+</script>
+</body>
+</html>
