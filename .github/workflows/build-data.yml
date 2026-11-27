@@ -1,0 +1,50 @@
+name: Build Detail Doors data
+
+on:
+  workflow_dispatch:
+    inputs:
+      prints:      { description: "How many prints", default: "1500" }
+      drawings:    { description: "How many drawings", default: "900" }
+      photographs: { description: "How many photographs", default: "400" }
+  schedule:
+    - cron: "23 8 1 * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-data
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore cached thumbnails
+        uses: actions/cache@v4
+        with:
+          path: .cache/thumbs
+          key: thumbs-${{ github.run_id }}
+          restore-keys: thumbs-
+      - run: pip install pillow numpy
+      - run: >
+          python3 tools/build_data.py
+          --prints "${{ github.event.inputs.prints || '1500' }}"
+          --drawings "${{ github.event.inputs.drawings || '900' }}"
+          --photographs "${{ github.event.inputs.photographs || '400' }}"
+      - name: Commit the data files if they changed
+        run: |
+          git add -A data
+          if git diff --cached --quiet; then
+            echo "No change to data/."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Update Detail Doors data"
+            git push
+          fi
