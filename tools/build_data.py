@@ -7,22 +7,28 @@ What it does
      and photographs (sizes set below or on the command line).
   3. Works out each work's physical size in cm from its dimensions text, and
      keeps it only if its shape agrees with the image's shape.
-  4. Downloads each work's 200px thumbnail (cached in .cache/thumbs).
-  5. Describes the whole image, and every piece of a 3x3 and a 5x5 grid over
-     it, with a small "looks like" descriptor (colour layout + edge directions).
-  6. Writes data/works.json, data/whole.bin and data/patches-NNN.bin.
+  4. Downloads each work's image at up to 600px (falls back to the 200px thumbnail).
+  5. For the whole image, and every piece of a 3x3 and a 5x5 grid over it, computes
+     a CLIP image embedding (what it shows and how it's painted) and a small colour
+     descriptor (colour layout + edge directions). Results are cached per work in
+     .cache/feat, so a re-run only processes new works.
+  6. Writes data/works.json, data/clip_whole.bin, data/clip_whole_scale.bin,
+     data/clip-NNN.bin, data/whole.bin and data/patches-NNN.bin.
 
 Usage
-  pip install pillow numpy
+  pip install pillow numpy open_clip_torch torch
   python3 build_data.py                  # defaults
-  python3 build_data.py --prints 500     # fewer prints
   python3 build_data.py --limit 200      # quick trial run
+  python3 build_data.py --max-minutes 60 # stop starting new works after an hour
 """
 import argparse, csv, io, json, math, os, random, re, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image
+
+CLIP_SHARD = 64              # works per CLIP patches file
+BIG = "!600,600"             # image size used for the pieces
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
@@ -133,15 +139,41 @@ def describe(region):
     return np.clip(np.round(v), 0, 255).astype(np.uint8)
 
 
-def patches(img):
+def regions(img):
+    """The whole image, then every cell of each grid, in the order the page expects."""
     W, H = img.size
-    out = []
+    out = [img]
     for g in GRIDS:
         for r in range(g):
             for c in range(g):
-                box = (round(c * W / g), round(r * H / g), round((c + 1) * W / g), round((r + 1) * H / g))
-                out.append(describe(img.crop(box)))
+                out.append(img.crop((round(c * W / g), round(r * H / g), round((c + 1) * W / g), round((r + 1) * H / g))))
     return out
+
+
+class Clip:
+    def __init__(self, model, pretrained, threads):
+        import torch, open_clip
+        self.torch = torch
+        torch.set_num_threads(threads)
+        self.model, _, pre = open_clip.create_model_and_transforms(model, pretrained=None if pretrained == "none" else pretrained)
+        self.model.eval()
+        norm = [t for t in pre.transforms if t.__class__.__name__ == "Normalize"][0]
+        self.mean = torch.tensor(norm.mean).view(3, 1, 1)
+        self.std = torch.tensor(norm.std).view(3, 1, 1)
+        self.size = 224
+
+    def embed(self, ims):
+        """ims: list of PIL images. Each is squashed to 224x224 (no cropping, so nothing the
+        visitor sees in a piece is cut off). Returns L2-normalised float32 array."""
+        t = self.torch
+        x = t.stack([t.from_numpy(np.asarray(im.resize((self.size, self.size), Image.BICUBIC), dtype=np.float32) / 255).permute(2, 0, 1) for im in ims])
+        x = (x - self.mean) / self.std
+        out = []
+        with t.inference_mode():
+            for i in range(0, len(x), 64):
+                e = self.model.encode_image(x[i:i + 64]).float()
+                out.append(e / e.norm(dim=-1, keepdim=True))
+        return t.cat(out).numpy()
 
 
 # ---------- main ----------
@@ -157,7 +189,11 @@ def main():
     ap.add_argument("--drawings", type=int, default=900)
     ap.add_argument("--photographs", type=int, default=400)
     ap.add_argument("--limit", type=int, default=0, help="cap the total, for a trial run")
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=8, help="parallel image downloads")
+    ap.add_argument("--threads", type=int, default=os.cpu_count() or 2, help="CPU threads for CLIP")
+    ap.add_argument("--model", default="ViT-B-32")
+    ap.add_argument("--pretrained", default="openai", help="open_clip weights tag ('none' = untrained, for testing)")
+    ap.add_argument("--max-minutes", type=float, default=0, help="stop starting new works after this long; re-run to continue")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--image-base", default="", help="testing only: replace https://api.nga.gov/iiif")
     a = ap.parse_args()
@@ -192,83 +228,126 @@ def main():
     print(f"[build] {len(chosen)} works chosen "
           + ", ".join(f"{c}: {sum(1 for r in chosen if r['classification'] == c)}" for c in pools), flush=True)
 
-    tdir = os.path.join(CACHE, "thumbs")
-    os.makedirs(tdir, exist_ok=True)
+    tag = re.sub(r"[^A-Za-z0-9]+", "-", f"{a.model}-{a.pretrained}")
+    fdir = os.path.join(CACHE, "feat")
+    os.makedirs(fdir, exist_ok=True)
+    feat_path = lambda im: os.path.join(fdir, f"{im['uuid']}-{tag}.npz")
 
-    def thumb_url(im):
-        u = im["iiifthumburl"]
-        if a.image_base:
-            u = u.replace("https://api.nga.gov/iiif", a.image_base.rstrip("/"))
-        return u
+    def url(im, size):
+        u = im["iiifurl"].rstrip("/") + f"/full/{size}/0/default.jpg"
+        return u.replace("https://api.nga.gov/iiif", a.image_base.rstrip("/")) if a.image_base else u
 
-    def work(r):
+    def download(r):
         im = images[r["objectid"]]
-        path = os.path.join(tdir, im["uuid"] + ".jpg")
-        try:
-            if not os.path.exists(path):
-                blob = fetch(thumb_url(im))
-                Image.open(io.BytesIO(blob)).verify()
-                open(path, "wb").write(blob)
-            img = Image.open(path).convert("RGB")
-            if min(img.size) < 30:
-                return None
-            return r, im, describe(img), patches(img)
-        except Exception as e:  # noqa: BLE001
-            return ("ERR", str(e)[:120])
+        if os.path.exists(feat_path(im)):
+            return r, im, None, "cached"
+        err = "image too small"
+        for size, kind in ((BIG, "big"), ("!200,200", "thumb")):
+            try:
+                blob = fetch(url(im, size), tries=2 if kind == "big" else 3)
+                img = Image.open(io.BytesIO(blob)).convert("RGB")
+                if min(img.size) >= 30:
+                    return r, im, img, kind
+            except Exception as e:  # noqa: BLE001
+                err = str(e)[:120]
+        return r, im, None, "ERR " + err
 
-    works, whole, patch_rows, fails, first_err = [], [], [], 0, None
-    t0 = time.time()
+    print(f"[build] loading CLIP {a.model} ({a.pretrained}) ...", flush=True)
+    clip = Clip(a.model, a.pretrained, a.threads)
+
+    done, counts, first_err, t0, stopped = [], {"cached": 0, "big": 0, "thumb": 0, "failed": 0}, None, time.time(), False
+    CH = 24
     with ThreadPoolExecutor(a.workers) as ex:
-        for i, res in enumerate(ex.map(work, chosen), 1):
-            if res is None:
-                fails += 1
-            elif res[0] == "ERR":
-                fails += 1
-                first_err = first_err or res[1]
-                if fails >= 25 and not works:
-                    sys.exit(f"[build] ERROR: the first 25 thumbnails all failed. First error: {first_err}")
-            else:
-                r, im, wf, pf = res
-                size = physical_size(r["dimensions"], int(im["width"] or 0), int(im["height"] or 0))
-                works.append({
-                    "id": int(r["objectid"]),
-                    "t": r["title"].strip(),
-                    "a": (r["attribution"] or "Unknown artist").strip(),
-                    "d": (r["displaydate"] or "").strip(),
-                    "y": int(r["beginyear"]) if (r["beginyear"] or "").lstrip("-").isdigit() else None,
-                    "c": r["classification"],
-                    "m": short_medium(r["medium"]),
-                    "cl": (r["creditline"] or "").strip(),
-                    "cm": size,
-                    "u": im["iiifurl"].replace("https://api.nga.gov/iiif/", ""),
-                    "w": int(im["width"] or 0), "h": int(im["height"] or 0),
-                    "alt": (im["assistivetext"] or "").strip()[:400],
-                })
-                whole.append(wf)
-                patch_rows.append(np.stack(pf))
-            if i % 250 == 0 or i == len(chosen):
-                print(f"[build] {i}/{len(chosen)} done, {fails} skipped, {time.time() - t0:.0f}s", flush=True)
+        nxt = ex.map(download, chosen[:CH])
+        for s in range(0, len(chosen), CH):
+            batch = list(nxt)
+            if s + CH < len(chosen):
+                nxt = ex.map(download, chosen[s + CH:s + 2 * CH])   # fetch the next chunk while this one embeds
+            todo = []
+            for r, im, img, kind in batch:
+                if kind.startswith("ERR"):
+                    counts["failed"] += 1
+                    first_err = first_err or kind[4:]
+                    continue
+                counts[kind] += 1
+                if img is None:
+                    done.append((r, im))
+                    continue
+                regs = regions(img)
+                todo.append((r, im, regs, np.stack([describe(x) for x in regs])))
+            if todo:
+                emb = clip.embed([x for t in todo for x in t[2]])
+                k = len(todo[0][2])
+                for i, (r, im, regs, col) in enumerate(todo):
+                    np.savez(feat_path(im), clip=emb[i * k:(i + 1) * k].astype(np.float16), color=col)
+                    done.append((r, im))
+            n = min(s + CH, len(chosen))
+            if counts["failed"] >= 25 and not done:
+                sys.exit(f"[build] ERROR: the first 25 images all failed. First error: {first_err}")
+            if n % 240 == 0 or n == len(chosen):
+                el = time.time() - t0
+                print(f"[build] {n}/{len(chosen)} works, {el / 60:.1f} min. "
+                      f"cached {counts['cached']}, 600px {counts['big']}, 200px only {counts['thumb']}, failed {counts['failed']}", flush=True)
+            if a.max_minutes and time.time() - t0 > a.max_minutes * 60 and n < len(chosen):
+                print(f"[build] stopping after {a.max_minutes:g} minutes at {n}/{len(chosen)}; run again to continue.", flush=True)
+                stopped = True
+                break
+    if first_err:
+        print(f"[build] first download error: {first_err}", flush=True)
+    if len(done) < 50:
+        sys.exit(f"[build] ERROR: only {len(done)} works could be built. First error: {first_err}")
 
-    if len(works) < 50:
-        sys.exit(f"[build] ERROR: only {len(works)} works could be built. First error: {first_err}")
+    works, cw, ccol = [], [], []
+    for r, im in done:
+        z = np.load(feat_path(im))
+        cw.append(z["clip"].astype(np.float32)); ccol.append(z["color"])
+        size = physical_size(r["dimensions"], int(im["width"] or 0), int(im["height"] or 0))
+        works.append({
+            "id": int(r["objectid"]),
+            "t": r["title"].strip(),
+            "a": (r["attribution"] or "Unknown artist").strip(),
+            "d": (r["displaydate"] or "").strip(),
+            "y": int(r["beginyear"]) if (r["beginyear"] or "").lstrip("-").isdigit() else None,
+            "c": r["classification"],
+            "m": short_medium(r["medium"]),
+            "cl": (r["creditline"] or "").strip(),
+            "cm": size,
+            "u": im["iiifurl"].replace("https://api.nga.gov/iiif/", ""),
+            "w": int(im["width"] or 0), "h": int(im["height"] or 0),
+            "alt": (im["assistivetext"] or "").strip()[:400],
+        })
+    cw = np.stack(cw)            # works x (1 + patches) x dim
+    ccol = np.stack(ccol)
+
+    def q8(v):
+        """int8 with one scale per vector: v ~= q * scale."""
+        m = np.abs(v).max(-1, keepdims=True)
+        m[m == 0] = 1
+        return np.round(v / m * 127).astype(np.int8), (m[..., 0] / 127).astype(np.float32)
 
     os.makedirs(DATA, exist_ok=True)
     for f in os.listdir(DATA):
-        if f.startswith("patches-") and f.endswith(".bin"):
+        if (f.startswith("patches-") or f.startswith("clip-")) and f.endswith(".bin"):
             os.remove(os.path.join(DATA, f))
-    np.stack(whole).tofile(os.path.join(DATA, "whole.bin"))
-    allp = np.stack(patch_rows)
+    qw, sw = q8(cw[:, 0])
+    qw.tofile(os.path.join(DATA, "clip_whole.bin")); sw.tofile(os.path.join(DATA, "clip_whole_scale.bin"))
+    qp, _ = q8(cw[:, 1:])       # a piece is only ever the query, so its scale doesn't change the ranking
+    for s in range(0, len(works), CLIP_SHARD):
+        qp[s:s + CLIP_SHARD].tofile(os.path.join(DATA, f"clip-{s // CLIP_SHARD:03d}.bin"))
+    ccol[:, 0].tofile(os.path.join(DATA, "whole.bin"))
     for s in range(0, len(works), SHARD):
-        allp[s:s + SHARD].tofile(os.path.join(DATA, f"patches-{s // SHARD:03d}.bin"))
+        ccol[s:s + SHARD, 1:].tofile(os.path.join(DATA, f"patches-{s // SHARD:03d}.bin"))
     meta = {
         "built": time.strftime("%Y-%m-%d"),
         "feat": FEAT, "grid": GRID, "bins": BINS, "grids": list(GRIDS), "shard": SHARD,
+        "clip": {"model": a.model, "weights": a.pretrained, "dim": int(cw.shape[-1]), "shard": CLIP_SHARD},
         "iiif": "https://api.nga.gov/iiif/",
         "works": works,
     }
     json.dump(meta, open(os.path.join(DATA, "works.json"), "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
     sized = sum(1 for w in works if w["cm"])
-    print(f"[build] wrote {len(works)} works ({sized} with a trusted size), {fails} skipped", flush=True)
+    print(f"[build] wrote {len(works)} works ({sized} with a trusted size)"
+          + ("; not finished, run again to add the rest" if stopped else ""), flush=True)
 
 
 if __name__ == "__main__":
