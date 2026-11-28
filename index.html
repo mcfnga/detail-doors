@@ -113,8 +113,8 @@ footer{border-top:1px solid var(--line);padding:18px 0 32px;font-size:14px;color
         <button class="pill" type="button" data-g="3" aria-pressed="true">Large</button>
         <button class="pill" type="button" data-g="5" aria-pressed="false">Small</button></span>
         <span class="grp" style="margin-left:10px"><span class="lbl">Doors</span>
-        <button class="pill" type="button" id="surprise" aria-pressed="true" title="Favor matches that are a very different size, age or medium">Surprising</button>
-        <button class="pill" type="button" id="close" aria-pressed="false" title="Show only the closest visual matches">Closest</button></span>
+        <button class="pill" type="button" id="close" aria-pressed="true" title="Show the closest matches">Closest</button>
+        <button class="pill" type="button" id="surprise" aria-pressed="false" title="Among close matches, favor ones that are a very different size, age or medium">Surprising</button></span>
       </div>
     </section>
 
@@ -129,7 +129,7 @@ footer{border-top:1px solid var(--line);padding:18px 0 32px;font-size:14px;color
   </main>
 
   <footer>
-    Images: Courtesy National Gallery of Art, Washington, open-access collection. Matches are made by a simple comparison of color layout and brushstroke direction, so they are about how a piece <em>looks</em>, not what it shows. Sizes come from the Gallery's catalogue dimensions and are approximate. <span id="built"></span> A prototype; not an official Gallery site.
+    Images: Courtesy National Gallery of Art, Washington, open-access collection. Matches use CLIP, an AI image model that compares what a piece shows and how it is made, with color layout as a lighter second check. It can be wrong in interesting ways. Sizes come from the Gallery's catalogue dimensions and are approximate. <span id="built"></span> A prototype; not an official Gallery site.
   </footer>
 </div>
 
@@ -140,7 +140,7 @@ const $ = id => document.getElementById(id);
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const S = {
   meta: null, works: [], whole: null, FEAT: 0, shards: new Map(),
-  g: 3, mode: "surprise", cur: -1, sel: -1, trail: [], pos: -1, idOf: new Map(),
+  g: 3, mode: "close", cur: -1, sel: -1, trail: [], pos: -1, idOf: new Map(),
   wholeF: null, norm: null,
 };
 let IIIF = "https://api.nga.gov/iiif/";
@@ -159,13 +159,20 @@ async function load() {
   S.meta = meta; S.works = meta.works; S.FEAT = meta.feat;
   IIIF = (qs.get("base") ? qs.get("base").replace(/\/?$/, "/") : meta.iiif);
   S.whole = new Uint8Array(buf);
+  if (!meta.clip) throw new Error("these data files were built without CLIP; run the build again");
+  S.DIM = meta.clip.dim;
+  const [cw, cs] = await Promise.all(["clip_whole.bin", "clip_whole_scale.bin"].map(f =>
+    fetch("data/" + f).then(r => { if (!r.ok) throw new Error(f + " " + r.status); return r.arrayBuffer(); })));
+  S.cw = new Int8Array(cw); S.cs = new Float32Array(cs);
+  if (S.cw.length !== S.works.length * S.DIM || S.cs.length !== S.works.length) throw new Error("CLIP files do not match works.json");
   if (S.whole.length !== S.works.length * S.FEAT) throw new Error("whole.bin does not match works.json");
   S.works.forEach((w, i) => S.idOf.set(w.id, i));
   S.NPATCH = meta.grids.reduce((a, g) => a + g * g, 0);
   // weights per feature, so color, edge direction and texture count roughly equally
   const C = meta.grid * meta.grid * 3, B = meta.bins;
   S.weights = new Float32Array(S.FEAT);
-  for (let i = 0; i < S.FEAT; i++) S.weights[i] = i < C ? 1 / C : i < C + B ? 0.7 / B : 0.3;
+  for (let i = 0; i < S.FEAT; i++) S.weights[i] = i < C ? (i % 3 === 0 ? 1 / (2.55 * 2.55) : 1) / C : i < C + B ? 0.7 / B : 0.3;
+  S.clipShards = new Map();
   $("built").textContent = "Data built " + meta.built + " from the Gallery's open data (" + S.works.length.toLocaleString() + " works).";
 }
 async function patchVec(i, g, cell) {
@@ -183,6 +190,21 @@ async function patchVec(i, g, cell) {
   return arr.subarray(start, start + S.FEAT);
 }
 
+async function clipPatch(i, g, cell) {
+  const sh = S.meta.clip.shard, k = Math.floor(i / sh);
+  if (!S.clipShards.has(k)) {
+    const p = fetch("data/clip-" + String(k).padStart(3, "0") + ".bin")
+      .then(r => { if (!r.ok) throw new Error("CLIP piece file " + r.status); return r.arrayBuffer(); })
+      .then(b => new Int8Array(b));
+    S.clipShards.set(k, p);
+    p.catch(() => S.clipShards.delete(k));
+  }
+  const arr = await S.clipShards.get(k);
+  let off = 0; for (const gg of S.meta.grids) { if (gg === g) break; off += gg * gg; }
+  const start = ((i % sh) * S.NPATCH + off + cell) * S.DIM;
+  return arr.subarray(start, start + S.DIM);
+}
+
 /* ---------- matching ---------- */
 function dist(q, j) {
   const f = S.FEAT, w = S.weights, base = j * f; let d = 0;
@@ -190,34 +212,42 @@ function dist(q, j) {
   return Math.sqrt(d);
 }
 function pieceCm(w, g) { return w.cm ? [w.cm[0] / g, w.cm[1] / g] : null; }
+function zscore(arr) {
+  let m = 0; for (const v of arr) m += v; m /= arr.length;
+  let v2 = 0; for (const v of arr) v2 += (v - m) * (v - m);
+  const sd = Math.sqrt(v2 / arr.length) || 1;
+  return arr.map(v => (v - m) / sd);
+}
 async function findDoors() {
-  const cur = S.works[S.cur], q = await patchVec(S.cur, S.g, S.sel);
-  const aspect = cur.w / cur.h;
+  const cur = S.works[S.cur];
+  const [qc, qk] = await Promise.all([patchVec(S.cur, S.g, S.sel), clipPatch(S.cur, S.g, S.sel)]);
+  let qn = 0; for (let k = 0; k < S.DIM; k++) qn += qk[k] * qk[k]; qn = Math.sqrt(qn) || 1;
   const piece = pieceCm(cur, S.g);
   const seen = new Set(S.trail);
-  const cands = [];
+  const ids = [], cos = [], col = [];
   for (let j = 0; j < S.works.length; j++) {
     if (seen.has(j)) continue;
     const w = S.works[j];
     if (w.a === cur.a && w.t === cur.t) continue;
-    let d = dist(q, j) + 6 * Math.abs(Math.log(aspect / (w.w / w.h)));
-    cands.push([d, j]);
+    let d = 0; const base = j * S.DIM;
+    for (let k = 0; k < S.DIM; k++) d += qk[k] * S.cw[base + k];
+    ids.push(j); cos.push(d * S.cs[j] / qn); col.push(dist(qc, j));
   }
-  cands.sort((a, b) => a[0] - b[0]);
-  let pool = cands.slice(0, S.mode === "surprise" ? 60 : 24);
+  // CLIP (what the piece shows and how it's made) leads; colour layout is a lighter second opinion
+  const zc = zscore(cos), zk = zscore(col);
+  let ranked = ids.map((j, n) => [zc[n] - 0.35 * zk[n], j]).sort((a, b) => b[0] - a[0]);
   if (S.mode === "surprise") {
-    // reward a big change of size, age or medium, but only among close-looking candidates
-    const d0 = pool[0][0], span = (pool[pool.length - 1][0] - d0) || 1;
-    pool = pool.map(([d, j]) => {
+    // only among the 20 best looks: reward a big change of size, age or medium
+    ranked = ranked.slice(0, 20).map(([sc, j]) => {
       const w = S.works[j]; let bonus = 0;
-      if (piece && w.cm) bonus += Math.min(Math.abs(Math.log(w.cm[1] / piece[1])), Math.log(40)) / Math.log(40) * 0.45;
-      if (cur.y != null && w.y != null) bonus += Math.min(Math.abs(cur.y - w.y), 400) / 400 * 0.3;
-      if (w.c !== cur.c) bonus += 0.15;
-      return [(d - d0) / span - bonus, j];
-    }).sort((a, b) => a[0] - b[0]);
+      if (piece && w.cm) bonus += Math.min(Math.abs(Math.log(w.cm[1] / piece[1])), Math.log(40)) / Math.log(40) * 0.35;
+      if (cur.y != null && w.y != null) bonus += Math.min(Math.abs(cur.y - w.y), 400) / 400 * 0.2;
+      if (w.c !== cur.c) bonus += 0.1;
+      return [sc + bonus, j];
+    }).sort((a, b) => b[0] - a[0]);
   }
   const out = [], perArtist = new Map();
-  for (const [, j] of pool) {
+  for (const [, j] of ranked) {
     const a = S.works[j].a, n = perArtist.get(a) || 0;
     if (n >= 2) continue;
     perArtist.set(a, n + 1); out.push(j);
