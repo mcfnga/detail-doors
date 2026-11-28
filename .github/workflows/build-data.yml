@@ -2,10 +2,6 @@ name: Build Detail Doors data
 
 on:
   workflow_dispatch:
-    inputs:
-      prints:      { description: "How many prints", default: "1500" }
-      drawings:    { description: "How many drawings", default: "900" }
-      photographs: { description: "How many photographs", default: "400" }
 
 permissions:
   contents: write
@@ -34,9 +30,15 @@ jobs:
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install open_clip_torch pillow numpy
       - name: Build data
-        run: >
-          python3 tools/build_data.py
-          --max-minutes 290
-          --prints "${{ github.event.inputs.prints || '1500' }}"
-          --drawings "${{ github.event.inputs.drawings || '900' }}"
-          --photographs "${{ github.event.inputs.photographs ||
+        run: python3 tools/build_data.py --max-minutes 290
+      - name: Commit the data files if they changed
+        run: |
+          git add -A data
+          if git diff --cached --quiet; then
+            echo "No change to data/."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Update Detail Doors data"
+            git push
+          fi
