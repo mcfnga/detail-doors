@@ -3,8 +3,8 @@
 
 Three steps, so the slow middle one can run as parallel jobs:
 
-  select    Pick the works (every open-access work with a primary image) and write
-            .cache/works.json.
+  select    Pick the works (every work with a primary image, open access or not, except
+            portfolio covers, volumes and technical material) and write .cache/works.json.
   embed     For one share of the works (--shard i --of n): download each image at up to
             600px, and for the whole image and every cell of a 3x3 and a 5x5 grid compute
             a CLIP embedding and a tiny colour summary. Cached per work in .cache/feat.
@@ -32,7 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = os.path.join(ROOT, ".cache")
 DIST = os.path.join(ROOT, "dist")
 RAW = "https://raw.githubusercontent.com/NationalGalleryOfArt/opendata/main/data/"
-SKIP_CLASSES = set()                      # every classification with an open-access image is included
+SKIP_CLASSES = {"Portfolio", "Volume", "Technical Material"}
 
 GRIDS = (3, 5)
 NREG = 1 + sum(g * g for g in GRIDS)      # whole image + pieces
@@ -188,7 +188,7 @@ def cmd_select(a):
     terms = ensure_csv("objects_terms.csv", a.src)
     images = {}
     for r in csv.DictReader(open(imgs, encoding="utf-8")):
-        if r["viewtype"] == "primary" and r["openaccess"] == "1" and r["iiifurl"]:
+        if r["viewtype"] == "primary" and r["iiifurl"]:
             images[r["depictstmsobjectid"]] = r
     kw = collections.defaultdict(list)
     for r in csv.DictReader(open(terms, encoding="utf-8")):
@@ -211,6 +211,7 @@ def cmd_select(a):
             "c": r["classification"], "m": (r["medium"] or "").split("\n")[0].strip()[:120],
             "cl": (r["creditline"] or "").strip(), "cm": physical_size(r["dimensions"], w, h),
             "w": w, "h": h, "alt": (im["assistivetext"] or "").strip()[:400], "kw": kw.get(oid, []),
+            "oa": im["openaccess"] == "1",
         })
     works.sort(key=lambda x: x["id"])
     if a.limit:
@@ -218,6 +219,7 @@ def cmd_select(a):
         works.sort(key=lambda x: x["id"])
     os.makedirs(CACHE, exist_ok=True)
     json.dump(works, open(os.path.join(CACHE, "works.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    log(f"{sum(1 for w in works if not w['oa'])} of them have images that are not open access")
     log(f"selected {len(works)} works: " + ", ".join(f"{k} {v}" for k, v in collections.Counter(w["c"] for w in works).most_common()))
 
 
@@ -309,11 +311,38 @@ def cmd_embed(a):
 
 
 # ---------- assemble ----------
-VISUAL_TERMS = ["sky", "clouds", "sea", "waves", "foliage", "drapery", "hands", "a face", "an eye", "hair",
+VISUAL_TERMS = ["a person", "a nude figure", "sky", "clouds", "sea", "waves", "foliage", "drapery", "hands", "a face", "an eye", "hair",
                 "a pattern", "stripes", "lettering", "shadow", "light", "fire", "smoke", "snow", "flowers",
                 "fabric", "stone", "wood", "a crowd", "a doorway", "a ceiling", "a floor", "a column"]
-GENERIC = {"figures", "figure", "frame", "writing", "time", "motion", "death", "nature", "male figure",
-           "female figure", "costume", "seated figure", "standing figure", "profile", "nude"}
+# Keywords that are never used as labels. A label is CLIP's guess from a square of an image, so it should
+# only name things you can see. Left out: identity (race, ethnicity, gender, occupation), named people,
+# places, record formats, and abstract ideas.
+GENERIC = {
+    # too general to help
+    "figures", "figure", "frame", "writing", "costume", "seated figure", "standing figure", "profile", "nude",
+    "male figure", "female figure", "standing", "seated", "reclining", "walking", "playing", "form", "design",
+    "color", "art", "painting", "drawing", "sculpture", "text", "words", "numeral", "sign",
+    # identity: not something to guess from an image
+    "african american", "african-americans", "native american", "female", "male", "men", "women",
+    "artist", "photographer", "poet", "writer", "actor", "musician", "athlete", "dancer", "soldier", "soldiers",
+    "police", "peasants", "portrait of a man", "self-portrait", "mother",
+    # named people and places
+    "christ", "christ child", "john the baptist", "o'keeffe, georgia", "new york", "new york city", "california",
+    "lake george", "louisiana", "massachusetts", "pennsylvania", "france", "venice", "washington, dc", "mexico",
+    "paris", "italy", "rome", "england", "colorado", "chicago", "germany", "texas", "virginia", "london",
+    "arizona", "india", "oregon", "brooklyn", "san francisco", "china", "japan", "florida", "vietnam",
+    "western united states",
+    # record formats
+    "cdv", "cabinet card", "stereograph", "postcard", "theater program",
+    # ideas, events and themes
+    "time", "motion", "death", "nature", "history", "politics", "political", "religious", "religion",
+    "environment", "science", "social", "commercial", "domestic", "rural", "travel", "industry", "labor",
+    "technology", "illness", "violence", "war", "military", "transportation", "agriculture", "time of day",
+    "sports and recreation", "movement", "civil rights movement", "space race", "world war ii", "protest",
+    "non-representational", "family", "children", "child", "fashion", "music", "party", "blood", "combat",
+    # people are labelled neutrally (see VISUAL_TERMS) rather than by gender or age
+    "man", "woman", "girl", "boy", "girls", "female nude", "male nude", "prison", "farmer",
+}
 
 
 def cmd_assemble(a):
@@ -326,11 +355,11 @@ def cmd_assemble(a):
     for p in packs:
         z = np.load(p)
         ids.append(z["ids"]); cl.append(z["clip"]); co.append(z["color"]); unfinished += bool(z["stopped"])
-    ids = np.concatenate(ids); cl = np.concatenate(cl); co = np.concatenate(co)
-    order = np.argsort(ids)
-    ids, cl, co = ids[order], cl[order], co[order]
+    ids = np.concatenate(ids); co = np.concatenate(co)
+    cl = np.concatenate(cl)          # works x regions x 512, float16 (about 4 GB for 113,000 works)
     keep = np.array([int(i) in byid for i in ids])
-    ids, cl, co = ids[keep], cl[keep], co[keep]
+    if not keep.all():
+        ids, cl, co = ids[keep], cl[keep], co[keep]
     N = len(ids)
     log(f"assembling {N} works from {len(packs)} shards ({len(works) - N} missing)")
     if N < 50:
@@ -382,7 +411,8 @@ def cmd_assemble(a):
 
     # ---- words: the Gallery's own keywords, scored by CLIP's text side ----
     kwc = collections.Counter(k.lower() for w in W for k in set(w["kw"]))
-    vocab = [k for k, n in kwc.most_common() if n >= a.min_keyword and k not in GENERIC][:300]
+    # the 184 most-used keywords that pass the exclusions; past that the list fills with places, names and events
+    vocab = [k for k, n in kwc.most_common() if n >= a.min_keyword and k not in GENERIC][:184]
     vocab += [t for t in VISUAL_TERMS if t not in vocab]
     clip = Clip(a.model, a.pretrained, a.threads)
     T = np.mean([clip.text([tmpl.format(t) for t in vocab]) for tmpl in
@@ -436,6 +466,7 @@ def cmd_assemble(a):
         "cm": [w["cm"] or 0 for w in W], "u": [w["uuid"] for w in W], "wh": [[w["w"], w["h"]] for w in W],
         "kw": [sorted({vidx[k.lower()] for k in w["kw"] if k.lower() in vidx}) for w in W],
         "lab": lab_top[:, 0, :].tolist(), "lc": lab_conf[:, 0].tolist(),
+        "oa": [1 if w.get("oa", True) else 0 for w in W],
     }
     json.dump(index, open(os.path.join(out, "index.json"), "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
     meta = {

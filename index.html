@@ -173,7 +173,7 @@ footer{border-top:1px solid var(--line);padding:18px 0 32px;font-size:14px;color
   </main>
 
   <footer>
-    Images: Courtesy National Gallery of Art, Washington, open-access collection. Matches use CLIP, an AI image model that compares what a piece shows and how it is made, with color layout as a lighter second check. It can be wrong in interesting ways. Sizes come from the National Gallery's catalogue dimensions and are approximate. <span id="built"></span> This site is an independent concept not endorsed by the National Gallery of Art.
+    Images: Courtesy National Gallery of Art, Washington. Many are open access; those that are not are marked and may be protected by copyright. Matches use CLIP, an AI image model that compares what a piece shows and how it is made, with color layout as a lighter second check. It can be wrong in interesting ways. Sizes come from the National Gallery's catalogue dimensions and are approximate. <span id="built"></span> This site is an independent concept not endorsed by the National Gallery of Art.
   </footer>
 </div>
 
@@ -232,7 +232,7 @@ async function load() {
 }
 function work(i) {
   const x = S.ix;
-  return { i, id: x.id[i], t: x.t[i], a: x.a[i], d: x.d[i], y: x.y[i], c: S.meta.classes[x.c[i]], cm: x.cm[i] || null, u: x.u[i], w: x.wh[i][0], h: x.wh[i][1] };
+  return { i, id: x.id[i], t: x.t[i], a: x.a[i], d: x.d[i], y: x.y[i], c: S.meta.classes[x.c[i]], cm: x.cm[i] || null, u: x.u[i], w: x.wh[i][0], h: x.wh[i][1], oa: !x.oa || x.oa[i] === 1 };
 }
 async function pieceRec(i) {
   const k = Math.floor(i / S.meta.pieceShard);
@@ -411,6 +411,7 @@ async function renderInfo() {
     <h2>${esc(w.t)}</h2><div class="by">${esc(w.a)}${w.d ? ", " + esc(w.d) : ""}</div>
     <div class="meta" id="medium"></div>
     <details><summary>About this work</summary><p id="alt"></p><p id="credit"></p></details>
+    ${w.oa ? "" : `<div class="meta rights">Image not open access; it may be protected by copyright.</div>`}
     <div class="links"><a href="${ngaURL(w)}" target="_blank" rel="noopener">View at nga.gov</a></div>`;
   $("artImg").alt = w.t + " by " + w.a;
   const d = await details(at); if (at !== S.cur) return;
