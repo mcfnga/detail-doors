@@ -1,55 +1,59 @@
 #!/usr/bin/env python3
-"""Build the data files for Detail Doors from the National Gallery of Art open data.
+"""Build Detail Doors from the National Gallery of Art open data.
 
-What it does
-  1. Reads objects.csv and published_images.csv (downloads them if missing).
-  2. Picks open-access works: all paintings plus a sample of prints, drawings
-     and photographs (sizes set below or on the command line).
-  3. Works out each work's physical size in cm from its dimensions text, and
-     keeps it only if its shape agrees with the image's shape.
-  4. Downloads each work's image at up to 600px (falls back to the 200px thumbnail).
-  5. For the whole image, and every piece of a 3x3 and a 5x5 grid over it, computes
-     a CLIP image embedding (what it shows and how it's painted) and a small colour
-     descriptor (colour layout + edge directions). Results are cached per work in
-     .cache/feat, so a re-run only processes new works.
-  6. Writes data/works.json, data/clip_whole.bin, data/clip_whole_scale.bin,
-     data/clip-NNN.bin, data/whole.bin and data/patches-NNN.bin.
+Three steps, so the slow middle one can run as parallel jobs:
+
+  select    Pick the works (every open-access work with an image, except portfolio
+            covers, volumes and technical material) and write .cache/works.json.
+  embed     For one share of the works (--shard i --of n): download each image at up to
+            600px, and for the whole image and every cell of a 3x3 and a 5x5 grid compute
+            a CLIP embedding and a tiny colour summary. Cached per work in .cache/feat.
+            Writes .cache/out/shard-i.npz.
+  assemble  Combine the shards, compress the embeddings, correct for "hub" works that
+            match everything, label pieces with words from the Gallery's own keyword list,
+            and write the site to dist/ (index.html + data/).
+
+  all       select + embed (one shard) + assemble, for running on one computer.
 
 Usage
-  pip install pillow numpy open_clip_torch torch
-  python3 build_data.py                  # defaults
-  python3 build_data.py --limit 200      # quick trial run
-  python3 build_data.py --max-minutes 60 # stop starting new works after an hour
+  pip install pillow numpy torch open_clip_torch
+  python3 tools/build_data.py all --limit 300           # quick trial
+  python3 tools/build_data.py select
+  python3 tools/build_data.py embed --shard 0 --of 12
+  python3 tools/build_data.py assemble
 """
-import argparse, csv, io, json, math, os, random, re, sys, time, urllib.request
+import argparse, collections, csv, glob, io, json, math, os, random, re, shutil, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image
 
-CLIP_SHARD = 64              # works per CLIP patches file
-BIG = "!600,600"             # image size used for the pieces
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA = os.path.join(ROOT, "data")
 CACHE = os.path.join(ROOT, ".cache")
+DIST = os.path.join(ROOT, "dist")
 RAW = "https://raw.githubusercontent.com/NationalGalleryOfArt/opendata/main/data/"
+SKIP_CLASSES = {"Portfolio", "Volume", "Technical Material"}
 
-GRID = 4                     # colour layout: GRID x GRID cells, Lab
-BINS = 8                     # edge-direction histogram bins
-FEAT = GRID * GRID * 3 + BINS + 2   # + edge energy + lightness spread
-GRIDS = (3, 5)               # patch grids stored per work
-NPATCH = sum(g * g for g in GRIDS)
-SHARD = 256                  # works per patches file
+GRIDS = (3, 5)
+NREG = 1 + sum(g * g for g in GRIDS)      # whole image + pieces
+BIG = "!600,600"
+COL = 12                                  # colour summary: 2x2 grid of Lab
+DIM = 128                                 # compressed CLIP size shipped to the browser
+PIECE_SHARD = 32                          # works per pieces file
+DETAIL_SHARD = 512                        # works per details file
 
 csv.field_size_limit(10**9)
+
+
+def log(*a):
+    print("[build]", *a, flush=True)
 
 
 def fetch(url, timeout=30, tries=3):
     last = None
     for i in range(tries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "detail-doors-build/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "detail-doors-build/2.0"})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read()
         except Exception as e:  # noqa: BLE001
@@ -62,7 +66,7 @@ def ensure_csv(name, src):
     path = os.path.join(src, name)
     if not os.path.exists(path):
         os.makedirs(src, exist_ok=True)
-        print(f"[build] downloading {name} ...", flush=True)
+        log(f"downloading {name} ...")
         open(path, "wb").write(fetch(RAW + name, timeout=300))
     return path
 
@@ -76,12 +80,12 @@ PREFER = ("painted surface", "image", "sheet", "overall", "support", "plate", "b
 
 
 def physical_size(text, px_w, px_h):
-    """Return (height_cm, width_cm) or None if no line agrees with the image shape."""
+    """(height_cm, width_cm), or None unless a dimension line has the image's proportions."""
     if not px_w or not px_h:
         return None
     img_ratio = px_h / px_w
     cands = []
-    for line in text.split("\n"):
+    for line in (text or "").split("\n"):
         low = line.strip().lower()
         if not low or any(low.startswith(s) for s in SKIP):
             continue
@@ -99,48 +103,13 @@ def physical_size(text, px_w, px_h):
         rank = next((i for i, p in enumerate(PREFER) if label.startswith(p)), len(PREFER))
         cands.append((rank, h, w))
     for _, h, w in sorted(cands, key=lambda c: c[0]):
-        if abs(math.log((h / w) / img_ratio)) < 0.12:   # shapes agree within ~12%
+        if abs(math.log((h / w) / img_ratio)) < 0.12:
             return round(h, 1), round(w, 1)
     return None
 
 
-# ---------- descriptor ----------
-def srgb_to_lab(rgb):
-    c = rgb / 255.0
-    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
-    M = np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]])
-    xyz = c @ M.T / np.array([0.95047, 1.0, 1.08883])
-    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
-    L = 116 * f[..., 1] - 16
-    a = 500 * (f[..., 0] - f[..., 1])
-    b = 200 * (f[..., 1] - f[..., 2])
-    return np.stack([L, a, b], -1)
-
-
-def describe(region):
-    """region: PIL RGB image. Returns uint8 vector of length FEAT."""
-    small = np.asarray(region.resize((GRID, GRID), Image.BOX), dtype=np.float64)
-    lab = srgb_to_lab(small).reshape(-1, 3)
-    col = np.empty(GRID * GRID * 3)
-    col[0::3] = lab[:, 0] * 2.55
-    col[1::3] = lab[:, 1] + 128
-    col[2::3] = lab[:, 2] + 128
-    g = np.asarray(region.convert("L").resize((24, 24), Image.BOX), dtype=np.float64)
-    gx = g[1:-1, 2:] - g[1:-1, :-2]
-    gy = g[2:, 1:-1] - g[:-2, 1:-1]
-    mag = np.hypot(gx, gy)
-    ang = (np.arctan2(gy, gx) % math.pi) / math.pi * BINS
-    hist = np.bincount(np.minimum(ang.astype(int), BINS - 1).ravel(), weights=mag.ravel(), minlength=BINS)
-    tot = hist.sum()
-    hist = hist / tot * 255 if tot > 0 else np.full(BINS, 255 / BINS)
-    energy = min(255, mag.mean() * 4)
-    spread = min(255, g.std() * 3)
-    v = np.concatenate([col, hist, [energy, spread]])
-    return np.clip(np.round(v), 0, 255).astype(np.uint8)
-
-
+# ---------- image pieces ----------
 def regions(img):
-    """The whole image, then every cell of each grid, in the order the page expects."""
     W, H = img.size
     out = [img]
     for g in GRIDS:
@@ -150,6 +119,34 @@ def regions(img):
     return out
 
 
+def srgb_to_lab(rgb):
+    c = rgb / 255.0
+    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    M = np.array([[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]])
+    xyz = c @ M.T / np.array([0.95047, 1.0, 1.08883])
+    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+
+
+def colour(region):
+    """2x2 grid of Lab colours as 12 bytes: L in 0..100 scaled to 0..250, a and b offset by 128."""
+    lab = srgb_to_lab(np.asarray(region.resize((2, 2), Image.BOX), dtype=np.float64)).reshape(-1, 3)
+    v = np.empty(COL)
+    v[0::3] = lab[:, 0] * 2.5
+    v[1::3] = lab[:, 1] + 128
+    v[2::3] = lab[:, 2] + 128
+    return np.clip(np.round(v), 0, 255).astype(np.uint8)
+
+
+def old_colour(c58):
+    """Convert a v1 cached colour row (4x4 Lab grid, L*2.55) to the v2 2x2 summary."""
+    g = c58[..., :48].astype(np.float64).reshape(c58.shape[:-1] + (4, 4, 3))
+    g = g.reshape(g.shape[:-3] + (2, 2, 2, 2, 3)).mean(axis=(-4, -2))
+    g = g.reshape(g.shape[:-3] + (12,))
+    g[..., 0::3] *= 2.5 / 2.55
+    return np.clip(np.round(g), 0, 255).astype(np.uint8)
+
+
 class Clip:
     def __init__(self, model, pretrained, threads):
         import torch, open_clip
@@ -157,16 +154,14 @@ class Clip:
         torch.set_num_threads(threads)
         self.model, _, pre = open_clip.create_model_and_transforms(model, pretrained=None if pretrained == "none" else pretrained)
         self.model.eval()
+        self.tok = open_clip.get_tokenizer(model)
         norm = [t for t in pre.transforms if t.__class__.__name__ == "Normalize"][0]
         self.mean = torch.tensor(norm.mean).view(3, 1, 1)
         self.std = torch.tensor(norm.std).view(3, 1, 1)
-        self.size = 224
 
     def embed(self, ims):
-        """ims: list of PIL images. Each is squashed to 224x224 (no cropping, so nothing the
-        visitor sees in a piece is cut off). Returns L2-normalised float32 array."""
         t = self.torch
-        x = t.stack([t.from_numpy(np.asarray(im.resize((self.size, self.size), Image.BICUBIC), dtype=np.float32) / 255).permute(2, 0, 1) for im in ims])
+        x = t.stack([t.from_numpy(np.asarray(im.resize((224, 224), Image.BICUBIC), dtype=np.float32) / 255).permute(2, 0, 1) for im in ims])
         x = (x - self.mean) / self.std
         out = []
         with t.inference_mode():
@@ -175,179 +170,303 @@ class Clip:
                 out.append(e / e.norm(dim=-1, keepdim=True))
         return t.cat(out).numpy()
 
+    def text(self, prompts):
+        t = self.torch
+        with t.inference_mode():
+            e = self.model.encode_text(self.tok(prompts)).float()
+        return (e / e.norm(dim=-1, keepdim=True)).numpy()
 
-# ---------- main ----------
-def short_medium(m):
-    m = (m or "").split("\n")[0].strip()
-    return m if len(m) <= 80 else m[:77].rstrip() + "…"
+
+def tag_of(a):
+    return re.sub(r"[^A-Za-z0-9]+", "-", f"{a.model}-{a.pretrained}")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--src", default=os.path.join(CACHE, "opendata"), help="folder holding the two CSVs")
-    ap.add_argument("--prints", type=int, default=1500)
-    ap.add_argument("--drawings", type=int, default=900)
-    ap.add_argument("--photographs", type=int, default=400)
-    ap.add_argument("--limit", type=int, default=0, help="cap the total, for a trial run")
-    ap.add_argument("--workers", type=int, default=8, help="parallel image downloads")
-    ap.add_argument("--threads", type=int, default=os.cpu_count() or 2, help="CPU threads for CLIP")
-    ap.add_argument("--model", default="ViT-B-32")
-    ap.add_argument("--pretrained", default="openai", help="open_clip weights tag ('none' = untrained, for testing)")
-    ap.add_argument("--max-minutes", type=float, default=0, help="stop starting new works after this long; re-run to continue")
-    ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--image-base", default="", help="testing only: replace https://api.nga.gov/iiif")
-    a = ap.parse_args()
-
-    objs_path = ensure_csv("objects.csv", a.src)
-    imgs_path = ensure_csv("published_images.csv", a.src)
-
+# ---------- select ----------
+def cmd_select(a):
+    objs = ensure_csv("objects.csv", a.src)
+    imgs = ensure_csv("published_images.csv", a.src)
+    terms = ensure_csv("objects_terms.csv", a.src)
     images = {}
-    for r in csv.DictReader(open(imgs_path, encoding="utf-8")):
-        if r["viewtype"] == "primary" and r["openaccess"] == "1" and r["iiifthumburl"]:
+    for r in csv.DictReader(open(imgs, encoding="utf-8")):
+        if r["viewtype"] == "primary" and r["openaccess"] == "1" and r["iiifurl"]:
             images[r["depictstmsobjectid"]] = r
-
-    pools = {"Painting": [], "Print": [], "Drawing": [], "Photograph": []}
-    for r in csv.DictReader(open(objs_path, encoding="utf-8")):
-        c = r["classification"]
-        if c in pools and r["objectid"] in images and r.get("isvirtual", "0") == "0":
-            im = images[r["objectid"]]
-            # works on paper are sampled only from those with a trusted size, so the size twist works
-            if c != "Painting" and not physical_size(r["dimensions"], int(im["width"] or 0), int(im["height"] or 0)):
-                continue
-            pools[c].append(r)
-    rng = random.Random(a.seed)
-    want = {"Painting": None, "Print": a.prints, "Drawing": a.drawings, "Photograph": a.photographs}
-    chosen = []
-    for c, rows in pools.items():
-        rows.sort(key=lambda r: int(r["objectid"]))
-        n = want[c]
-        chosen += rows if n is None or n >= len(rows) else rng.sample(rows, n)
-    rng.shuffle(chosen)
+    kw = collections.defaultdict(list)
+    for r in csv.DictReader(open(terms, encoding="utf-8")):
+        if r["termtype"] == "Keyword" and r["objectid"] in images:
+            kw[r["objectid"]].append(r["term"].strip())
+    works = []
+    for r in csv.DictReader(open(objs, encoding="utf-8")):
+        oid = r["objectid"]
+        if oid not in images or r.get("isvirtual", "0") != "0" or r["classification"] in SKIP_CLASSES:
+            continue
+        im = images[oid]
+        w, h = int(im["width"] or 0), int(im["height"] or 0)
+        if not w or not h:
+            continue
+        works.append({
+            "id": int(oid), "uuid": im["uuid"], "iiif": im["iiifurl"].rstrip("/"),
+            "t": r["title"].strip(), "a": (r["attribution"] or "Unknown artist").strip(),
+            "d": (r["displaydate"] or "").strip(),
+            "y": int(r["beginyear"]) if (r["beginyear"] or "").lstrip("-").isdigit() else None,
+            "c": r["classification"], "m": (r["medium"] or "").split("\n")[0].strip()[:120],
+            "cl": (r["creditline"] or "").strip(), "cm": physical_size(r["dimensions"], w, h),
+            "w": w, "h": h, "alt": (im["assistivetext"] or "").strip()[:400], "kw": kw.get(oid, []),
+        })
+    works.sort(key=lambda x: x["id"])
     if a.limit:
-        chosen = chosen[: a.limit]
-    print(f"[build] {len(chosen)} works chosen "
-          + ", ".join(f"{c}: {sum(1 for r in chosen if r['classification'] == c)}" for c in pools), flush=True)
+        works = random.Random(a.seed).sample(works, min(a.limit, len(works)))
+        works.sort(key=lambda x: x["id"])
+    os.makedirs(CACHE, exist_ok=True)
+    json.dump(works, open(os.path.join(CACHE, "works.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    log(f"selected {len(works)} works: " + ", ".join(f"{k} {v}" for k, v in collections.Counter(w["c"] for w in works).most_common()))
 
-    tag = re.sub(r"[^A-Za-z0-9]+", "-", f"{a.model}-{a.pretrained}")
+
+# ---------- embed ----------
+def cmd_embed(a):
+    works = json.load(open(os.path.join(CACHE, "works.json"), encoding="utf-8"))
+    mine = [w for i, w in enumerate(works) if i % a.of == a.shard]
+    log(f"shard {a.shard + 1} of {a.of}: {len(mine)} works")
     fdir = os.path.join(CACHE, "feat")
     os.makedirs(fdir, exist_ok=True)
-    feat_path = lambda im: os.path.join(fdir, f"{im['uuid']}-{tag}.npz")
+    tag = tag_of(a)
+    fpath = lambda w: os.path.join(fdir, f"{w['uuid']}-{tag}.npz")
 
-    def url(im, size):
-        u = im["iiifurl"].rstrip("/") + f"/full/{size}/0/default.jpg"
+    def url(w, size):
+        u = w["iiif"] + f"/full/{size}/0/default.jpg"
         return u.replace("https://api.nga.gov/iiif", a.image_base.rstrip("/")) if a.image_base else u
 
-    def download(r):
-        im = images[r["objectid"]]
-        if os.path.exists(feat_path(im)):
-            return r, im, None, "cached"
+    def download(w):
+        if os.path.exists(fpath(w)):
+            return w, None, "cached"
         err = "image too small"
         for size, kind in ((BIG, "big"), ("!200,200", "thumb")):
             try:
-                blob = fetch(url(im, size), tries=2 if kind == "big" else 3)
-                img = Image.open(io.BytesIO(blob)).convert("RGB")
+                img = Image.open(io.BytesIO(fetch(url(w, size), tries=2 if kind == "big" else 3))).convert("RGB")
                 if min(img.size) >= 30:
-                    return r, im, img, kind
+                    return w, img, kind
             except Exception as e:  # noqa: BLE001
                 err = str(e)[:120]
-        return r, im, None, "ERR " + err
+        return w, None, "ERR " + err
 
-    print(f"[build] loading CLIP {a.model} ({a.pretrained}) ...", flush=True)
     clip = Clip(a.model, a.pretrained, a.threads)
-
-    done, counts, first_err, t0, stopped = [], {"cached": 0, "big": 0, "thumb": 0, "failed": 0}, None, time.time(), False
+    counts = collections.Counter()
+    first_err, t0, stopped, done = None, time.time(), False, []
     CH = 24
     with ThreadPoolExecutor(a.workers) as ex:
-        nxt = ex.map(download, chosen[:CH])
-        for s in range(0, len(chosen), CH):
+        nxt = ex.map(download, mine[:CH])
+        for s in range(0, len(mine), CH):
             batch = list(nxt)
-            if s + CH < len(chosen):
-                nxt = ex.map(download, chosen[s + CH:s + 2 * CH])   # fetch the next chunk while this one embeds
+            if s + CH < len(mine):
+                nxt = ex.map(download, mine[s + CH:s + 2 * CH])
             todo = []
-            for r, im, img, kind in batch:
+            for w, img, kind in batch:
                 if kind.startswith("ERR"):
                     counts["failed"] += 1
                     first_err = first_err or kind[4:]
                     continue
                 counts[kind] += 1
                 if img is None:
-                    done.append((r, im))
+                    done.append(w)
                     continue
                 regs = regions(img)
-                todo.append((r, im, regs, np.stack([describe(x) for x in regs])))
+                todo.append((w, regs, np.stack([colour(x) for x in regs])))
             if todo:
-                emb = clip.embed([x for t in todo for x in t[2]])
-                k = len(todo[0][2])
-                for i, (r, im, regs, col) in enumerate(todo):
-                    np.savez(feat_path(im), clip=emb[i * k:(i + 1) * k].astype(np.float16), color=col)
-                    done.append((r, im))
-            n = min(s + CH, len(chosen))
+                emb = clip.embed([x for t in todo for x in t[1]])
+                for i, (w, regs, col) in enumerate(todo):
+                    np.savez(fpath(w), clip=emb[i * NREG:(i + 1) * NREG].astype(np.float16), color=col)
+                    done.append(w)
+            n = min(s + CH, len(mine))
             if counts["failed"] >= 25 and not done:
                 sys.exit(f"[build] ERROR: the first 25 images all failed. First error: {first_err}")
-            if n % 240 == 0 or n == len(chosen):
-                el = time.time() - t0
-                print(f"[build] {n}/{len(chosen)} works, {el / 60:.1f} min. "
-                      f"cached {counts['cached']}, 600px {counts['big']}, 200px only {counts['thumb']}, failed {counts['failed']}", flush=True)
-            if a.max_minutes and time.time() - t0 > a.max_minutes * 60 and n < len(chosen):
-                print(f"[build] stopping after {a.max_minutes:g} minutes at {n}/{len(chosen)}; run again to continue.", flush=True)
+            if n % 480 == 0 or n == len(mine):
+                log(f"{n}/{len(mine)} works, {(time.time() - t0) / 60:.1f} min. cached {counts['cached']}, "
+                    f"600px {counts['big']}, 200px only {counts['thumb']}, failed {counts['failed']}")
+            if a.max_minutes and time.time() - t0 > a.max_minutes * 60 and n < len(mine):
+                log(f"stopping after {a.max_minutes:g} minutes at {n}/{len(mine)}; run again to continue")
                 stopped = True
                 break
     if first_err:
-        print(f"[build] first download error: {first_err}", flush=True)
-    if len(done) < 50:
-        sys.exit(f"[build] ERROR: only {len(done)} works could be built. First error: {first_err}")
+        log(f"first download error: {first_err}")
+    ids, cl, co = [], [], []
+    for w in done:
+        z = np.load(fpath(w))
+        c = z["color"]
+        ids.append(w["id"]); cl.append(z["clip"]); co.append(old_colour(c) if c.shape[-1] != COL else c)
+    os.makedirs(os.path.join(CACHE, "out"), exist_ok=True)
+    np.savez(os.path.join(CACHE, "out", f"shard-{a.shard:02d}.npz"), ids=np.array(ids, np.int64),
+             clip=np.stack(cl) if cl else np.zeros((0, NREG, 512), np.float16),
+             color=np.stack(co) if co else np.zeros((0, NREG, COL), np.uint8), stopped=stopped)
+    log(f"shard {a.shard + 1} wrote {len(ids)} works" + (" (not finished)" if stopped else ""))
 
-    works, cw, ccol = [], [], []
-    for r, im in done:
-        z = np.load(feat_path(im))
-        cw.append(z["clip"].astype(np.float32)); ccol.append(z["color"])
-        size = physical_size(r["dimensions"], int(im["width"] or 0), int(im["height"] or 0))
-        works.append({
-            "id": int(r["objectid"]),
-            "t": r["title"].strip(),
-            "a": (r["attribution"] or "Unknown artist").strip(),
-            "d": (r["displaydate"] or "").strip(),
-            "y": int(r["beginyear"]) if (r["beginyear"] or "").lstrip("-").isdigit() else None,
-            "c": r["classification"],
-            "m": short_medium(r["medium"]),
-            "cl": (r["creditline"] or "").strip(),
-            "cm": size,
-            "u": im["iiifurl"].replace("https://api.nga.gov/iiif/", ""),
-            "w": int(im["width"] or 0), "h": int(im["height"] or 0),
-            "alt": (im["assistivetext"] or "").strip()[:400],
-        })
-    cw = np.stack(cw)            # works x (1 + patches) x dim
-    ccol = np.stack(ccol)
+
+# ---------- assemble ----------
+VISUAL_TERMS = ["sky", "clouds", "sea", "waves", "foliage", "drapery", "hands", "a face", "an eye", "hair",
+                "a pattern", "stripes", "lettering", "shadow", "light", "fire", "smoke", "snow", "flowers",
+                "fabric", "stone", "wood", "a crowd", "a doorway", "a ceiling", "a floor", "a column"]
+GENERIC = {"figures", "figure", "frame", "writing", "time", "motion", "death", "nature", "male figure",
+           "female figure", "costume", "seated figure", "standing figure", "profile", "nude"}
+
+
+def cmd_assemble(a):
+    works = json.load(open(os.path.join(CACHE, "works.json"), encoding="utf-8"))
+    byid = {w["id"]: w for w in works}
+    packs = sorted(glob.glob(os.path.join(CACHE, "out", "shard-*.npz")))
+    if not packs:
+        sys.exit("[build] ERROR: no shard files in .cache/out")
+    ids, cl, co, unfinished = [], [], [], 0
+    for p in packs:
+        z = np.load(p)
+        ids.append(z["ids"]); cl.append(z["clip"]); co.append(z["color"]); unfinished += bool(z["stopped"])
+    ids = np.concatenate(ids); cl = np.concatenate(cl); co = np.concatenate(co)
+    order = np.argsort(ids)
+    ids, cl, co = ids[order], cl[order], co[order]
+    keep = np.array([int(i) in byid for i in ids])
+    ids, cl, co = ids[keep], cl[keep], co[keep]
+    N = len(ids)
+    log(f"assembling {N} works from {len(packs)} shards ({len(works) - N} missing)")
+    if N < 50:
+        sys.exit("[build] ERROR: too few works")
+    W = [byid[int(i)] for i in ids]
+
+    # ---- compress: PCA to DIM, fitted on a mix of whole images and pieces ----
+    rng = np.random.default_rng(1)
+    flat = cl.reshape(-1, cl.shape[-1])
+    samp = flat[rng.choice(len(flat), min(60000, len(flat)), replace=False)].astype(np.float32)
+    mu = samp.mean(0)
+    cov = np.cov((samp - mu).T)
+    vals, vecs = np.linalg.eigh(cov)
+    P = vecs[:, ::-1][:, :DIM].astype(np.float32)
+    kept = float(vals[::-1][:DIM].sum() / vals.sum())
+
+    def project(x):
+        y = (x.astype(np.float32) - mu) @ P
+        return y / np.maximum(np.linalg.norm(y, axis=-1, keepdims=True), 1e-6)
 
     def q8(v):
-        """int8 with one scale per vector: v ~= q * scale."""
         m = np.abs(v).max(-1, keepdims=True)
         m[m == 0] = 1
         return np.round(v / m * 127).astype(np.int8), (m[..., 0] / 127).astype(np.float32)
 
-    os.makedirs(DATA, exist_ok=True)
-    for f in os.listdir(DATA):
-        if (f.startswith("patches-") or f.startswith("clip-")) and f.endswith(".bin"):
-            os.remove(os.path.join(DATA, f))
-    qw, sw = q8(cw[:, 0])
-    qw.tofile(os.path.join(DATA, "clip_whole.bin")); sw.tofile(os.path.join(DATA, "clip_whole_scale.bin"))
-    qp, _ = q8(cw[:, 1:])       # a piece is only ever the query, so its scale doesn't change the ranking
-    for s in range(0, len(works), CLIP_SHARD):
-        qp[s:s + CLIP_SHARD].tofile(os.path.join(DATA, f"clip-{s // CLIP_SHARD:03d}.bin"))
-    ccol[:, 0].tofile(os.path.join(DATA, "whole.bin"))
-    for s in range(0, len(works), SHARD):
-        ccol[s:s + SHARD, 1:].tofile(os.path.join(DATA, f"patches-{s // SHARD:03d}.bin"))
-    meta = {
-        "built": time.strftime("%Y-%m-%d"),
-        "feat": FEAT, "grid": GRID, "bins": BINS, "grids": list(GRIDS), "shard": SHARD,
-        "clip": {"model": a.model, "weights": a.pretrained, "dim": int(cw.shape[-1]), "shard": CLIP_SHARD},
-        "iiif": "https://api.nga.gov/iiif/",
-        "works": works,
+    whole = project(cl[:, 0])
+    qw, sw = q8(whole)
+    wq = qw.astype(np.float32) * sw[:, None]          # what the browser will compute with
+
+    # ---- hub correction: how close each work is, on average, to its 10 nearest pieces ----
+    nq = min(20000, N * (NREG - 1))
+    qi = rng.choice(N * (NREG - 1), nq, replace=False)
+    Q = project(cl[:, 1:].reshape(-1, cl.shape[-1])[qi])
+    hub = np.empty(N, np.float32)
+    for s in range(0, N, 4096):
+        S = Q @ wq[s:s + 4096].T
+        k = min(10, nq)
+        hub[s:s + 4096] = np.sort(np.partition(S, -k, axis=0)[-k:], axis=0).mean(0)
+
+    # ---- fidelity check: does compression change the top 10? ----
+    fq = rng.choice(N * (NREG - 1), min(400, N), replace=False)
+    full_q = cl[:, 1:].reshape(-1, cl.shape[-1])[fq].astype(np.float32)
+    full_w = cl[:, 0].astype(np.float32)
+    top_full = np.argsort(-(full_q @ full_w.T), axis=1)[:, :10]
+    top_small = np.argsort(-(project(full_q) @ wq.T), axis=1)[:, :10]
+    overlap = float(np.mean([len(set(x) & set(y)) / 10 for x, y in zip(top_full, top_small)]))
+    log(f"compression: 512 -> {DIM} numbers keeps {kept:.0%} of the variation; "
+        f"top-10 matches agree {overlap:.0%} with full size")
+
+    # ---- words: the Gallery's own keywords, scored by CLIP's text side ----
+    kwc = collections.Counter(k.lower() for w in W for k in set(w["kw"]))
+    vocab = [k for k, n in kwc.most_common() if n >= a.min_keyword and k not in GENERIC][:300]
+    vocab += [t for t in VISUAL_TERMS if t not in vocab]
+    clip = Clip(a.model, a.pretrained, a.threads)
+    T = np.mean([clip.text([tmpl.format(t) for t in vocab]) for tmpl in
+                 ("an artwork showing {}.", "a detail of a painting showing {}.", "a drawing of {}.")], axis=0)
+    T /= np.linalg.norm(T, axis=1, keepdims=True)
+    vidx = {t: i for i, t in enumerate(vocab)}
+    lab_top = np.empty((N, NREG, 2), np.uint8)
+    lab_conf = np.empty((N, NREG), np.uint8)
+    for s in range(0, N, 2048):
+        S = cl[s:s + 2048].astype(np.float32) @ T.T          # n x regions x vocab
+        e = np.exp((S - S.max(-1, keepdims=True)) * 100)      # CLIP's usual temperature
+        p = e / e.sum(-1, keepdims=True)
+        top = np.argsort(-p, axis=-1)[..., :2]
+        lab_top[s:s + 2048] = top
+        lab_conf[s:s + 2048] = np.round(np.take_along_axis(p, top[..., :1], -1)[..., 0] * 255)
+
+    pc = lab_conf[:, 1:].ravel() / 255
+    log(f"word labels: confidence of pieces' best word, 25/50/75%: "
+        f"{np.percentile(pc, 25):.2f} / {np.percentile(pc, 50):.2f} / {np.percentile(pc, 75):.2f}; "
+        f"{np.mean(pc >= a.label_min):.0%} of pieces clear the --label-min of {a.label_min}")
+
+    # ---- write the site ----
+    out = os.path.join(DIST, "data")
+    if os.path.exists(DIST):
+        shutil.rmtree(DIST)
+    os.makedirs(out)
+    for f in ("index.html", ".nojekyll"):
+        if os.path.exists(os.path.join(ROOT, f)):
+            shutil.copy(os.path.join(ROOT, f), DIST)
+    qw.tofile(os.path.join(out, "whole.bin"))
+    sw.tofile(os.path.join(out, "whole_scale.bin"))
+    hub.tofile(os.path.join(out, "hub.bin"))
+    co[:, 0].tofile(os.path.join(out, "whole_color.bin"))
+    # one record per work: pieces' CLIP (int8), pieces' colour, pieces' two best words, confidence
+    for s in range(0, N, PIECE_SHARD):
+        e = slice(s, s + PIECE_SHARD)
+        qp, _ = q8(project(cl[e, 1:]))   # a piece is only ever the query, so its scale isn't needed
+        n = qp.shape[0]
+        rec = np.concatenate([qp.view(np.uint8).reshape(n, -1), co[e, 1:].reshape(n, -1),
+                              lab_top[e, 1:].reshape(n, -1), lab_conf[e, 1:]], axis=1)
+        rec.tofile(os.path.join(out, f"pieces-{s // PIECE_SHARD:04d}.bin"))
+    for s in range(0, N, DETAIL_SHARD):
+        json.dump([[w["m"], w["cl"], w["alt"]] for w in W[s:s + DETAIL_SHARD]],
+                  open(os.path.join(out, f"details-{s // DETAIL_SHARD:03d}.json"), "w", encoding="utf-8"),
+                  ensure_ascii=False, separators=(",", ":"))
+    classes = sorted({w["c"] for w in W})
+    cidx = {c: i for i, c in enumerate(classes)}
+    index = {
+        "id": [w["id"] for w in W], "t": [w["t"] for w in W], "a": [w["a"] for w in W], "d": [w["d"] for w in W],
+        "y": [w["y"] for w in W], "c": [cidx[w["c"]] for w in W],
+        "cm": [w["cm"] or 0 for w in W], "u": [w["uuid"] for w in W], "wh": [[w["w"], w["h"]] for w in W],
+        "kw": [sorted({vidx[k.lower()] for k in w["kw"] if k.lower() in vidx}) for w in W],
+        "lab": lab_top[:, 0, :].tolist(), "lc": lab_conf[:, 0].tolist(),
     }
-    json.dump(meta, open(os.path.join(DATA, "works.json"), "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
-    sized = sum(1 for w in works if w["cm"])
-    print(f"[build] wrote {len(works)} works ({sized} with a trusted size)"
-          + ("; not finished, run again to add the rest" if stopped else ""), flush=True)
+    json.dump(index, open(os.path.join(out, "index.json"), "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
+    meta = {
+        "built": time.strftime("%Y-%m-%d"), "n": N, "dim": DIM, "col": COL, "grids": list(GRIDS),
+        "pieceShard": PIECE_SHARD, "detailShard": DETAIL_SHARD, "classes": classes, "vocab": vocab,
+        "iiif": "https://api.nga.gov/iiif/", "model": f"{a.model} ({a.pretrained})",
+        "check": {"varianceKept": round(kept, 3), "top10Agreement": round(overlap, 3)},
+        "labelMin": a.label_min,
+        "unfinishedShards": unfinished,
+    }
+    json.dump(meta, open(os.path.join(out, "meta.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    total = sum(os.path.getsize(os.path.join(out, f)) for f in os.listdir(out))
+    sized = sum(1 for w in W if w["cm"])
+    log(f"wrote {N} works ({sized} with a trusted size), {len(vocab)} words, {total / 1e6:.0f} MB in dist/data"
+        + (f"; {unfinished} shard(s) did not finish, run the build again to add the rest" if unfinished else ""))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("step", choices=["select", "embed", "assemble", "all"])
+    ap.add_argument("--src", default=os.path.join(CACHE, "opendata"))
+    ap.add_argument("--limit", type=int, default=0, help="random sample of this many works, for a trial")
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--shard", type=int, default=0)
+    ap.add_argument("--of", type=int, default=1)
+    ap.add_argument("--workers", type=int, default=4, help="parallel image downloads per job")
+    ap.add_argument("--threads", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("--model", default="ViT-B-32")
+    ap.add_argument("--pretrained", default="openai", help="'none' = untrained, for testing only")
+    ap.add_argument("--max-minutes", type=float, default=0)
+    ap.add_argument("--min-keyword", type=int, default=40, help="keywords used at least this often become labels")
+    ap.add_argument("--label-min", type=float, default=0.08, help="only show a word label above this confidence")
+    ap.add_argument("--image-base", default="", help="testing only: replace https://api.nga.gov/iiif")
+    a = ap.parse_args()
+    if a.step in ("select", "all"):
+        cmd_select(a)
+    if a.step in ("embed", "all"):
+        cmd_embed(a)
+    if a.step in ("assemble", "all"):
+        cmd_assemble(a)
 
 
 if __name__ == "__main__":

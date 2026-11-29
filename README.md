@@ -1,40 +1,35 @@
 # Detail Doors
 
-An NGA Labs experiment. Tap a piece of an artwork (a cloud, a hand, a patch of shadow) and step through it into a whole other artwork that looks like that piece. Sizes come from the Gallery's catalogue, so each door also says how the piece and the new work compare in real size.
+An NGA Labs experiment. Tap a piece of an artwork (a cloud, a hand, a patch of shadow) and step through it into a whole other artwork that looks like that piece.
 
-Static site for GitHub Pages. No server, no keys.
+## How it's built
 
-## First-time setup
+One GitHub Actions workflow, **Build and publish Detail Doors**, does everything and publishes straight to GitHub Pages. The data is not stored in the repository.
 
-1. Upload everything in this folder to a new public repository (for example `detail-doors`).
-2. **Settings → Actions → General → Workflow permissions:** choose **Read and write permissions** and save, so the build can commit its data.
-3. **Actions → Build Detail Doors data → Run workflow.** It downloads the Gallery's open data and about 5,700 thumbnails, which takes roughly 10–30 minutes. When it finishes, a `data/` folder appears in the repo.
-4. **Settings → Pages:** Deploy from a branch, `main`, folder `/ (root)`.
+1. **select** picks every open-access work with an image in the Gallery's open data (about 62,000; portfolio covers, volumes and technical material are left out).
+2. **embed** runs as 12 parallel jobs. Each downloads its share of images at up to 600px and, for the whole image and every cell of a 3×3 and a 5×5 grid, computes a CLIP embedding (ViT-B/32, OpenAI weights) and a small colour summary. Results are cached per work, so later runs only process new works. A job stops starting new works after 300 minutes; run the workflow again to finish.
+3. **assemble** combines the shares and:
+   - compresses each embedding from 512 to 128 numbers, and logs how much that changes the top-10 matches;
+   - measures how close each work is to everything ("hubness"), so works that match almost anything count for less;
+   - labels every piece with its best two words from the Gallery's own keyword list (keywords used at least 40 times, plus a few visual words), using CLIP's text side, and logs how confident those labels are;
+   - writes the site to `dist/` (about 300 MB).
+4. **deploy** publishes `dist/` to GitHub Pages.
 
-The page shows "Couldn't load the collection data" until step 3 has finished.
+## Setup (once)
 
-## Building the data on your own computer instead
+- **Settings → Pages → Build and deployment → Source: GitHub Actions.**
+- Then **Actions → Build and publish Detail Doors → Run workflow.**
 
-```
-pip install pillow numpy
-python3 tools/build_data.py --limit 300     # quick trial
-python3 tools/build_data.py                 # full build
-```
+## How matching works in the browser
 
-Then commit the `data/` folder. To view it locally, run `python3 -m http.server` in this folder and open http://localhost:8000 (opening index.html directly won't load the data).
-
-## How it works
-
-- `tools/build_data.py` picks all open-access paintings plus a sample of prints, drawings and photographs that have a usable size. For each it downloads the 200px thumbnail and computes a small "looks like" descriptor (a 4×4 grid of colours plus a histogram of edge directions) for the whole image and for every cell of a 3×3 and a 5×5 grid over it.
-- A work's physical size is taken from its dimensions text, and only kept if its proportions agree with the image's within about 12%. Otherwise the page makes no size claim for it.
-- In the browser, the chosen piece's descriptor is compared with every whole work's. **Closest** shows the nearest matches. **Surprising** takes the nearest 60 and favours ones that differ most in size, date or medium.
-- The trail is kept in the page address, so a trail can be bookmarked or shared.
+For the chosen piece, every work is scored by CLIP similarity minus that work's hubness, with colour layout as a lighter second check. A work gets a bonus when the Gallery's catalogue keywords include the word CLIP gave the piece, and a penalty each time it has already been offered in this visit. **Surprising** reorders the best 24 to favour a big change in size, date or medium. At most two doors per artist.
 
 ## Files
 
-- `index.html`: the whole app
-- `tools/build_data.py`: builds `data/`
-- `.github/workflows/build-data.yml`: runs the build on GitHub
-- `data/works.json`, `data/whole.bin`, `data/patches-NNN.bin`: generated
+- `index.html`: the app
+- `tools/build_data.py`: `select`, `embed`, `assemble`, or `all` to run everything on one computer
+- `.github/workflows/build-data.yml`: the workflow
 
-Images: Courtesy National Gallery of Art, Washington, open-access collection. Not an official Gallery site.
+Running it on your own computer: `pip install pillow numpy torch open_clip_torch`, then `python3 tools/build_data.py all --limit 300` for a trial, and `python3 -m http.server -d dist` to view it.
+
+Images: Courtesy National Gallery of Art, Washington, open-access collection. This site is an independent concept not endorsed by the National Gallery of Art.
