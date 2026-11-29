@@ -1,54 +1,106 @@
-name: Build Detail Doors data
+name: Build and publish Detail Doors
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+  pages: write
+  id-token: write
 
 concurrency:
   group: build-data
   cancel-in-progress: false
 
 jobs:
-  build:
+  select:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: pip install pillow numpy
+      - name: Pick the works
+        run: python3 tools/build_data.py select
+      - uses: actions/upload-artifact@v4
+        with:
+          name: works
+          path: .cache/works.json
+          retention-days: 2
+
+  embed:
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: works
+          path: .cache
       - name: Restore cached results
         uses: actions/cache@v4
         with:
           path: .cache/feat
-          key: feat-${{ github.run_id }}
-          restore-keys: feat-
+          key: feat-s${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: |
+            feat-s${{ matrix.shard }}-
+            feat-
       - name: Install CLIP (CPU only)
         run: |
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install open_clip_torch pillow numpy
-      - name: Build data
-        run: python3 tools/build_data.py --max-minutes 290
-      - name: Commit the data files if they changed
+      - name: Run CLIP on this share of the works
+        run: python3 tools/build_data.py embed --shard ${{ matrix.shard }} --of 12 --max-minutes 300
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: .cache/out/
+          retention-days: 2
+
+  assemble:
+    needs: [select, embed]
+    if: ${{ always() && needs.select.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: works
+          path: .cache
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: .cache/out
+          merge-multiple: true
+      - name: Install CLIP (CPU only)
         run: |
-          git add -A data
-          if git diff --cached --quiet; then
-            echo "No change to data/."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Update Detail Doors data"
-          for attempt in 1 2 3; do
-            if git pull --rebase origin "$GITHUB_REF_NAME" && git push origin HEAD:"$GITHUB_REF_NAME"; then
-              exit 0
-            fi
-            echo "Push rejected, retrying in 15 seconds."
-            git rebase --abort 2>/dev/null || true
-            sleep 15
-          done
-          exit 1
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install open_clip_torch pillow numpy
+      - name: Put the site together
+        run: python3 tools/build_data.py assemble
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: assemble
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
