@@ -38,7 +38,6 @@ GRIDS = (3, 5)
 NREG = 1 + sum(g * g for g in GRIDS)      # whole image + pieces
 BIG = "!600,600"
 COL = 12                                  # colour summary: 2x2 grid of Lab
-DIM = 128                                 # compressed CLIP size shipped to the browser
 PIECE_SHARD = 32                          # works per pieces file
 DETAIL_SHARD = 512                        # works per details file
 
@@ -366,28 +365,62 @@ def cmd_assemble(a):
         sys.exit("[build] ERROR: too few works")
     W = [byid[int(i)] for i in ids]
 
-    # ---- compress: PCA to DIM, fitted on a mix of whole images and pieces ----
+    # ---- compress: try several sizes and two methods on the real data, keep the best that fits ----
     rng = np.random.default_rng(1)
     flat = cl.reshape(-1, cl.shape[-1])
     samp = flat[rng.choice(len(flat), min(60000, len(flat)), replace=False)].astype(np.float32)
     mu = samp.mean(0)
-    cov = np.cov((samp - mu).T)
-    vals, vecs = np.linalg.eigh(cov)
-    P = vecs[:, ::-1][:, :DIM].astype(np.float32)
-    kept = float(vals[::-1][:DIM].sum() / vals.sum())
-
-    def project(x):
-        y = (x.astype(np.float32) - mu) @ P
-        return y / np.maximum(np.linalg.norm(y, axis=-1, keepdims=True), 1e-6)
+    vals, vecs = np.linalg.eigh(np.cov((samp - mu).T))
+    Pc = vecs[:, ::-1].astype(np.float32)                       # centred principal directions
+    Pu = np.linalg.svd(samp, full_matrices=False)[2].T.astype(np.float32)   # uncentred directions
 
     def q8(v):
         m = np.abs(v).max(-1, keepdims=True)
         m[m == 0] = 1
         return np.round(v / m * 127).astype(np.int8), (m[..., 0] / 127).astype(np.float32)
 
+    def make_project(method, D):
+        if method == "centred":
+            P = Pc[:, :D]
+            def f(x):
+                y = (x.astype(np.float32) - mu) @ P
+                return y / np.maximum(np.linalg.norm(y, axis=-1, keepdims=True), 1e-6)
+        else:
+            P = Pu[:, :D]
+            def f(x):
+                return x.astype(np.float32) @ P              # keeps raw dot products, like full CLIP
+        return f
+
+    fq = rng.choice(N * (NREG - 1), min(400, N), replace=False)
+    full_q = cl[:, 1:].reshape(-1, cl.shape[-1])[fq].astype(np.float32)
+    full_w = cl[:, 0].astype(np.float32)
+    S_full = full_q @ full_w.T
+    top_full = np.argsort(-S_full, axis=1)[:, :10]
+    best_sim = np.take_along_axis(S_full, top_full, 1).mean()
+    site_other = 60e6
+    trials = []
+    for D in (128, 160, 192):
+        size = N * (NREG - 1) * (D + COL + 3) + N * (D + COL + 12) + site_other
+        for method in ("centred", "uncentred"):
+            f = make_project(method, D)
+            qw_, sw_ = q8(f(cl[:, 0]))
+            qq, _ = q8(f(full_q))
+            top = np.argsort(-(qq.astype(np.float32) @ qw_.T.astype(np.float32) * sw_), axis=1)[:, :10]
+            agree = float(np.mean([len(set(x) & set(y)) / 10 for x, y in zip(top_full, top)]))
+            kept_sim = float(np.take_along_axis(S_full, top, 1).mean() / best_sim)
+            trials.append((D, method, agree, kept_sim, size))
+            log(f"compression trial: {D} numbers, {method}: top-10 agree {agree:.0%}, "
+                f"similarity of picks {kept_sim:.1%} of the best possible, site about {size / 1e6:.0f} MB")
+    fits = [t for t in trials if t[4] <= a.max_site_mb * 1e6] or [min(trials, key=lambda t: t[4])]
+    top_agree = max(t[2] for t in fits)
+    D, method, agree, kept_sim, _ = min([t for t in fits if t[2] >= top_agree - 0.02], key=lambda t: (t[0], -t[2]))
+    project = make_project(method, D)
     whole = project(cl[:, 0])
     qw, sw = q8(whole)
     wq = qw.astype(np.float32) * sw[:, None]          # what the browser will compute with
+    overlap, kept = agree, kept_sim
+    log(f"compression chosen: 512 -> {D} numbers, {method}; top-10 matches agree {agree:.0%} with full size, "
+        f"picks keep {kept_sim:.1%} of the best similarity")
 
     # ---- hub correction: how close each work is, on average, to its 10 nearest pieces ----
     nq = min(20000, N * (NREG - 1))
@@ -398,16 +431,6 @@ def cmd_assemble(a):
         S = Q @ wq[s:s + 4096].T
         k = min(10, nq)
         hub[s:s + 4096] = np.sort(np.partition(S, -k, axis=0)[-k:], axis=0).mean(0)
-
-    # ---- fidelity check: does compression change the top 10? ----
-    fq = rng.choice(N * (NREG - 1), min(400, N), replace=False)
-    full_q = cl[:, 1:].reshape(-1, cl.shape[-1])[fq].astype(np.float32)
-    full_w = cl[:, 0].astype(np.float32)
-    top_full = np.argsort(-(full_q @ full_w.T), axis=1)[:, :10]
-    top_small = np.argsort(-(project(full_q) @ wq.T), axis=1)[:, :10]
-    overlap = float(np.mean([len(set(x) & set(y)) / 10 for x, y in zip(top_full, top_small)]))
-    log(f"compression: 512 -> {DIM} numbers keeps {kept:.0%} of the variation; "
-        f"top-10 matches agree {overlap:.0%} with full size")
 
     # ---- words: the Gallery's own keywords, scored by CLIP's text side ----
     kwc = collections.Counter(k.lower() for w in W for k in set(w["kw"]))
@@ -470,10 +493,10 @@ def cmd_assemble(a):
     }
     json.dump(index, open(os.path.join(out, "index.json"), "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
     meta = {
-        "built": time.strftime("%Y-%m-%d"), "n": N, "dim": DIM, "col": COL, "grids": list(GRIDS),
+        "built": time.strftime("%Y-%m-%d"), "n": N, "dim": D, "col": COL, "grids": list(GRIDS),
         "pieceShard": PIECE_SHARD, "detailShard": DETAIL_SHARD, "classes": classes, "vocab": vocab,
         "iiif": "https://api.nga.gov/iiif/", "model": f"{a.model} ({a.pretrained})",
-        "check": {"varianceKept": round(kept, 3), "top10Agreement": round(overlap, 3)},
+        "check": {"method": method, "top10Agreement": round(overlap, 3), "similarityKept": round(kept, 4)},
         "labelMin": a.label_min,
         "unfinishedShards": unfinished,
     }
@@ -498,6 +521,7 @@ def main():
     ap.add_argument("--pretrained", default="openai", help="'none' = untrained, for testing only")
     ap.add_argument("--max-minutes", type=float, default=0)
     ap.add_argument("--min-keyword", type=int, default=40, help="keywords used at least this often become labels")
+    ap.add_argument("--max-site-mb", type=float, default=900, help="largest site size a compression choice may produce")
     ap.add_argument("--label-min", type=float, default=0.08, help="only show a word label above this confidence")
     ap.add_argument("--image-base", default="", help="testing only: replace https://api.nga.gov/iiif")
     a = ap.parse_args()

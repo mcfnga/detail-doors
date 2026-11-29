@@ -123,7 +123,7 @@ jobs:
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install open_clip_torch pillow numpy
       - name: Run CLIP on this share of the works
-        run: python3 tools/build_data.py embed --shard ${{ matrix.shard }} --of 12 --max-minutes 300
+        run: python3 tools/build_data.py embed --shard ${{ matrix.shard }} --of 12 --max-minutes 300 --threads 3
       - name: Save this share's results for next time
         if: always()
         uses: actions/cache/save@v4
@@ -167,6 +167,7 @@ jobs:
 
   deploy:
     needs: assemble
+    if: ${{ always() && needs.assemble.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
