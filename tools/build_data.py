@@ -204,7 +204,7 @@ def cmd_select(a):
         if not w or not h:
             continue
         works.append({
-            "id": int(oid), "uuid": im["uuid"], "iiif": im["iiifurl"].rstrip("/"),
+            "id": int(oid), "acc": (r["accessionnum"] or "").strip(), "uuid": im["uuid"], "iiif": im["iiifurl"].rstrip("/"),
             "t": r["title"].strip(), "a": (r["attribution"] or "Unknown artist").strip(),
             "d": (r["displaydate"] or "").strip(),
             "y": int(r["beginyear"]) if (r["beginyear"] or "").lstrip("-").isdigit() else None,
@@ -461,7 +461,7 @@ def cmd_assemble(a):
     classes = sorted({w["c"] for w in W})
     cidx = {c: i for i, c in enumerate(classes)}
     index = {
-        "id": [w["id"] for w in W], "t": [w["t"] for w in W], "a": [w["a"] for w in W], "d": [w["d"] for w in W],
+        "id": [w["id"] for w in W], "acc": [w.get("acc", "") for w in W], "t": [w["t"] for w in W], "a": [w["a"] for w in W], "d": [w["d"] for w in W],
         "y": [w["y"] for w in W], "c": [cidx[w["c"]] for w in W],
         "cm": [w["cm"] or 0 for w in W], "u": [w["uuid"] for w in W], "wh": [[w["w"], w["h"]] for w in W],
         "kw": [sorted({vidx[k.lower()] for k in w["kw"] if k.lower() in vidx}) for w in W],

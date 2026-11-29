@@ -232,7 +232,7 @@ async function load() {
 }
 function work(i) {
   const x = S.ix;
-  return { i, id: x.id[i], t: x.t[i], a: x.a[i], d: x.d[i], y: x.y[i], c: S.meta.classes[x.c[i]], cm: x.cm[i] || null, u: x.u[i], w: x.wh[i][0], h: x.wh[i][1], oa: !x.oa || x.oa[i] === 1 };
+  return { i, id: x.id[i], acc: x.acc ? x.acc[i] : "", t: x.t[i], a: x.a[i], d: x.d[i], y: x.y[i], c: S.meta.classes[x.c[i]], cm: x.cm[i] || null, u: x.u[i], w: x.wh[i][0], h: x.wh[i][1], oa: !x.oa || x.oa[i] === 1 };
 }
 async function pieceRec(i) {
   const k = Math.floor(i / S.meta.pieceShard);
@@ -264,7 +264,8 @@ async function details(i) {
 /* ---------- urls & text ---------- */
 const imgURL = (w, size) => IIIF + w.u + "/full/" + size + "/0/default.jpg";
 const thumb = w => imgURL(w, "!200,200"), big = w => imgURL(w, "!1200,1200");
-const ngaURL = w => "https://www.nga.gov/artworks/" + w.id;
+// nga.gov finds a work by its accession number, e.g. https://www.nga.gov/accession/1991.1.1
+const ngaURL = w => w.acc ? "https://www.nga.gov/accession/" + encodeURIComponent(w.acc) : "https://www.nga.gov/artworks/" + w.id;
 const word = id => S.meta.vocab[id] || "";
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 function fmtLen(cm) { return cm >= 100 ? (cm / 100).toFixed(1).replace(/\.0$/, "") + " m" : cm >= 10 ? Math.round(cm) + " cm" : cm.toFixed(1).replace(/\.0$/, "") + " cm"; }
