@@ -3,8 +3,8 @@
 
 Three steps, so the slow middle one can run as parallel jobs:
 
-  select    Pick the works (every open-access work with an image, except portfolio
-            covers, volumes and technical material) and write .cache/works.json.
+  select    Pick the works (every open-access work with a primary image) and write
+            .cache/works.json.
   embed     For one share of the works (--shard i --of n): download each image at up to
             600px, and for the whole image and every cell of a 3x3 and a 5x5 grid compute
             a CLIP embedding and a tiny colour summary. Cached per work in .cache/feat.
@@ -32,7 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = os.path.join(ROOT, ".cache")
 DIST = os.path.join(ROOT, "dist")
 RAW = "https://raw.githubusercontent.com/NationalGalleryOfArt/opendata/main/data/"
-SKIP_CLASSES = {"Portfolio", "Volume", "Technical Material"}
+SKIP_CLASSES = set()                      # every classification with an open-access image is included
 
 GRIDS = (3, 5)
 NREG = 1 + sum(g * g for g in GRIDS)      # whole image + pieces
@@ -224,7 +224,8 @@ def cmd_select(a):
 # ---------- embed ----------
 def cmd_embed(a):
     works = json.load(open(os.path.join(CACHE, "works.json"), encoding="utf-8"))
-    mine = [w for i, w in enumerate(works) if i % a.of == a.shard]
+    # shares are fixed by object id, so adding works never moves existing ones to another job
+    mine = [w for w in works if w["id"] % a.of == a.shard]
     log(f"shard {a.shard + 1} of {a.of}: {len(mine)} works")
     fdir = os.path.join(CACHE, "feat")
     os.makedirs(fdir, exist_ok=True)
@@ -292,6 +293,14 @@ def cmd_embed(a):
         z = np.load(fpath(w))
         c = z["color"]
         ids.append(w["id"]); cl.append(z["clip"]); co.append(old_colour(c) if c.shape[-1] != COL else c)
+    # keep only this share's cached results, so each job's saved cache stays small
+    keep = {f"{w['uuid']}-{tag}.npz" for w in mine}
+    pruned = 0
+    for f in os.listdir(fdir):
+        if f not in keep:
+            os.remove(os.path.join(fdir, f)); pruned += 1
+    if pruned:
+        log(f"removed {pruned} cached results that belong to other shares")
     os.makedirs(os.path.join(CACHE, "out"), exist_ok=True)
     np.savez(os.path.join(CACHE, "out", f"shard-{a.shard:02d}.npz"), ids=np.array(ids, np.int64),
              clip=np.stack(cl) if cl else np.zeros((0, NREG, 512), np.float16),

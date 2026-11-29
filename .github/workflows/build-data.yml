@@ -46,20 +46,90 @@ jobs:
         with:
           name: works
           path: .cache
-      - name: Restore cached results
-        uses: actions/cache@v4
+      - name: Restore cached results (1 of 12)
+        uses: actions/cache/restore@v4
         with:
           path: .cache/feat
-          key: feat-s${{ matrix.shard }}-${{ github.run_id }}
-          restore-keys: |
-            feat-s${{ matrix.shard }}-
-            feat-
+          key: feat-s0-none
+          restore-keys: feat-s0-
+      - name: Restore cached results (2 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s1-none
+          restore-keys: feat-s1-
+      - name: Restore cached results (3 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s2-none
+          restore-keys: feat-s2-
+      - name: Restore cached results (4 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s3-none
+          restore-keys: feat-s3-
+      - name: Restore cached results (5 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s4-none
+          restore-keys: feat-s4-
+      - name: Restore cached results (6 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s5-none
+          restore-keys: feat-s5-
+      - name: Restore cached results (7 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s6-none
+          restore-keys: feat-s6-
+      - name: Restore cached results (8 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s7-none
+          restore-keys: feat-s7-
+      - name: Restore cached results (9 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s8-none
+          restore-keys: feat-s8-
+      - name: Restore cached results (10 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s9-none
+          restore-keys: feat-s9-
+      - name: Restore cached results (11 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s10-none
+          restore-keys: feat-s10-
+      - name: Restore cached results (12 of 12)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/feat
+          key: feat-s11-none
+          restore-keys: feat-s11-
       - name: Install CLIP (CPU only)
         run: |
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install open_clip_torch pillow numpy
       - name: Run CLIP on this share of the works
         run: python3 tools/build_data.py embed --shard ${{ matrix.shard }} --of 12 --max-minutes 300
+      - name: Save this share's results for next time
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/feat
+          key: feat-s${{ matrix.shard }}-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
         with:
           name: shard-${{ matrix.shard }}

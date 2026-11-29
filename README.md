@@ -6,8 +6,8 @@ An NGA Labs experiment. Tap a piece of an artwork (a cloud, a hand, a patch of s
 
 One GitHub Actions workflow, **Build and publish Detail Doors**, does everything and publishes straight to GitHub Pages. The data is not stored in the repository.
 
-1. **select** picks every open-access work with an image in the Gallery's open data (about 62,000; portfolio covers, volumes and technical material are left out).
-2. **embed** runs as 12 parallel jobs. Each downloads its share of images at up to 600px and, for the whole image and every cell of a 3×3 and a 5×5 grid, computes a CLIP embedding (ViT-B/32, OpenAI weights) and a small colour summary. Results are cached per work, so later runs only process new works. A job stops starting new works after 300 minutes; run the workflow again to finish.
+1. **select** picks every open-access work with a primary image in the Gallery's open data (63,861 as of November 2026).
+2. **embed** runs as 12 parallel jobs. Each downloads its share of images at up to 600px and, for the whole image and every cell of a 3×3 and a 5×5 grid, computes a CLIP embedding (ViT-B/32, OpenAI weights) and a small colour summary. Each job takes the works whose object id leaves its number when divided by 12, so adding works never moves existing ones between jobs. Every job restores all 12 jobs' cached results, uses what it needs, and saves only its own, so later runs only process new works. A job stops starting new works after 300 minutes; run the workflow again to finish.
 3. **assemble** combines the shares and:
    - compresses each embedding from 512 to 128 numbers, and logs how much that changes the top-10 matches;
    - measures how close each work is to everything ("hubness"), so works that match almost anything count for less;
